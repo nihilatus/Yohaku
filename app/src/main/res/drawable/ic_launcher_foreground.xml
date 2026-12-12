@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold ink calligraphy nib centered inside 66dp safe zone (21..87) -->
+    <path
+        android:fillColor="#141413"
+        android:pathData="M67,24 L82,39 L53,76 L32,82 L38,61 Z" />
+    <!-- Center slit & breather hole -->
+    <path
+        android:fillColor="#FAF8F3"
+        android:pathData="M56,49 A4.5,4.5 0 1,0 56,58 A4.5,4.5 0 1,0 56,49 Z" />
+    <path
+        android:strokeColor="#FAF8F3"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M53.5,56 L36,77" />
+    <!-- Sweeping ink brush underline -->
+    <path
+        android:fillColor="#141413"
+        android:pathData="M28,82 C44,86 64,85 80,79 C64,82 45,82 32,79 Z" />
+    <!-- Vermilion seal stamp dot -->
+    <path
+        android:fillColor="#B83B2A"
+        android:pathData="M73,63 A6.5,6.5 0 1,0 73,76 A6.5,6.5 0 1,0 73,63 Z" />
+</vector>

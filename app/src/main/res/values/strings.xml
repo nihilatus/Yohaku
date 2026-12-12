@@ -1,0 +1,132 @@
+<resources>
+    <!-- App & Navigation -->
+    <string name="app_name">Yohaku</string>
+    <string name="nav_pad">手寫板</string>
+    <string name="nav_debug">GATT 日誌</string>
+    <string name="nav_settings">設定</string>
+
+    <!-- BLE Status Header & Actions -->
+    <string name="status_ble_unsupported">裝置不支援 BLE</string>
+    <string name="status_permission_needed">需要藍牙權限</string>
+    <string name="status_bt_off">藍牙未開啟</string>
+    <string name="status_connected_client">已連線 %1$s · MTU %2$d</string>
+    <string name="status_starting_gatt">正在掛載 GATT…</string>
+    <string name="status_advertising_device">廣播中 · %1$s</string>
+    <string name="status_idle">未廣播</string>
+    <string name="action_start_ble">啟動廣播</string>
+    <string name="action_stop_ble">停止廣播</string>
+    <string name="action_grant_permission">授予權限</string>
+    <string name="action_enable_bt">開啟藍牙</string>
+    <string name="cd_switch_language">切換手寫語言（目前：%1$s）</string>
+    <string name="cd_language_selected">目前使用中</string>
+
+    <!-- Offline Model Download Dialog -->
+    <string name="dialog_model_title">離線模型 · %1$s</string>
+    <string name="dialog_model_checking">正在檢查離線模型狀態…</string>
+    <string name="dialog_model_downloading">正在下載 %1$s 離線手寫模型，完成後即可直接書寫辨識。</string>
+    <string name="dialog_model_not_downloaded">尚未下載「%1$s」離線手寫辨識模型。只需聯網下載一次，之後即可完全離線使用。</string>
+    <string name="action_download_model">下載離線模型</string>
+    <string name="action_retry_download">重試下載</string>
+    <string name="action_delete_model">刪除模型</string>
+    <string name="action_download_background">背景下載</string>
+    <string name="action_later">稍後</string>
+
+    <!-- Candidate Strip & Expanded Panel -->
+    <string name="candidates_empty">書寫後顯示候選字，點擊即送出</string>
+    <string name="candidates_recognizing">離線辨識中…</string>
+    <string name="candidates_none">未辨識出候選字，請繼續書寫或清除重試</string>
+    <string name="candidates_collapse">收合</string>
+    <string name="candidates_all">全部</string>
+    <string name="candidates_expand">展開</string>
+    <string name="cd_collapse_candidates">收合候選字</string>
+    <string name="cd_expand_candidates">展開全部候選字</string>
+    <string name="candidates_expanded_header">全部候選字（共 %1$d 個）</string>
+    <string name="candidates_pending_tag">待送</string>
+
+    <!-- Handwriting Canvas -->
+    <string name="action_clear">清除</string>
+    <string name="action_undo">復原</string>
+    <string name="action_recognize">辨識</string>
+    <string name="canvas_hint">在此手寫，停筆即時辨識並傳送至 kobodeck</string>
+    <string name="canvas_hint_select_language">初次使用請點選右上角地球圖示選擇語言並下載離線模型</string>
+    <string name="canvas_hint_pending_commit">續寫下筆自動送出「%1$s」，或點選上方改選其他字</string>
+    <string name="canvas_auto_send_on">連續手寫：開</string>
+    <string name="canvas_auto_send_off">連續手寫：關</string>
+
+    <!-- Punctuation Dock, Control Keys & Symbol Sheet -->
+    <string name="ctrl_backspace">退格</string>
+    <string name="ctrl_space">空白</string>
+    <string name="ctrl_enter">換行</string>
+    <string name="ctrl_left">左移</string>
+    <string name="ctrl_right">右移</string>
+    <string name="ctrl_up">上移</string>
+    <string name="ctrl_down">下移</string>
+    <string name="punct_fullwidth">全形</string>
+    <string name="punct_halfwidth">半形</string>
+    <string name="symbols_button_label">符號</string>
+    <string name="symbols_open_sheet">展開完整符號表</string>
+    <string name="symbols_sheet_title">%1$s符號表 · %2$s</string>
+    <string name="symbols_sent_flash">已送出「%1$s」</string>
+    <string name="symbols_long_press_hint">點選傳送至 kobodeck · 長按釘選或解除常用</string>
+    <string name="symbols_reset_defaults">還原預設</string>
+    <string name="symbols_reset_feedback">已還原%1$s預設常用符號</string>
+    <string name="symbols_pinned_feedback">已釘選「%1$s」至常用列（%2$d/%3$d）</string>
+    <string name="symbols_unpinned_feedback">已從常用列解除釘選「%1$s」</string>
+    <string name="symbols_limit_reached_feedback">常用符號已達上限（%1$d 個），請先解除其他符號</string>
+    <string name="symbols_action_unpin">解除釘選</string>
+    <string name="symbols_action_pin">釘選至常用列</string>
+    <string name="cd_symbol_pinned">已釘選</string>
+
+    <!-- BLE Debug Screen -->
+    <string name="debug_title">BLE GATT 監控與封包日誌</string>
+    <string name="debug_packet_stats">%1$d pkts · %2$d B</string>
+    <string name="debug_adv_idle">廣播狀態：已停止</string>
+    <string name="debug_adv_starting">廣播狀態：正在啟動 GATT Services…</string>
+    <string name="debug_adv_with_uuid">廣播中：HID (0x1812) + ScanResponse(名稱 + 自訂 UUID)</string>
+    <string name="debug_adv_name_only">廣播中：HID (0x1812) + ScanResponse(僅名稱)</string>
+    <string name="debug_adv_error">廣播錯誤：%1$s</string>
+    <string name="debug_services_registered">已註冊服務：%1$s</string>
+    <string name="debug_services_none">尚未掛載</string>
+    <string name="debug_no_clients">已連線閱讀器：目前無連線裝置（請於 Kobo 藍牙設定搜尋「%1$s」）</string>
+    <string name="debug_client_mtu">MTU %1$d · 單包上限 %2$d bytes</string>
+    <string name="debug_clear">清空日誌</string>
+    <string name="debug_send_test_utf8">測試 UTF-8 封包</string>
+    <string name="debug_send_test_hid">測試 HID 按鍵</string>
+    <string name="debug_empty">尚未記錄 GATT 事件，啟動廣播並連接閱讀器後將顯示即時封包。</string>
+    <string name="debug_channel_hid">HID</string>
+    <string name="debug_channel_utf8">UTF-8</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_section_ble">BLE Peripheral 與 KoboDeck UTF-8 UUID 設定</string>
+    <string name="settings_ble_description">預設同時掛載標準 HID (0x1812)、Device Info (0x180A)、Battery (0x180F) 與下方自訂 UTF-8 服務。修改後套用將立即重啟 GATT Server。</string>
+    <string name="settings_device_name_label">藍牙廣播名稱</string>
+    <string name="settings_service_uuid_label">KoboDeck UTF-8 Service UUID</string>
+    <string name="settings_tx_uuid_label">TX Characteristic UUID (Notify → kobodeck)</string>
+    <string name="settings_rx_uuid_label">RX Characteristic UUID (Write ← kobodeck)</string>
+    <string name="settings_uuid_invalid">請輸入合法的 128-bit UUID</string>
+    <string name="settings_mirror_hid_title">純 HID 連線時輸出 ASCII 字元</string>
+    <string name="settings_mirror_hid_desc">若閱讀器僅訂閱 0x2A4D HID Report，自動將英數符號轉為鍵盤碼</string>
+    <string name="settings_ble_saved_banner">已套用 UUID 設定並重新啟動 GATT Server</string>
+    <string name="settings_save_restart">套用並重啟 GATT Server</string>
+    <string name="settings_reset_uuids">還原預設 UUID</string>
+    <string name="settings_section_models">離線手寫辨識模型（ML Kit Digital Ink）</string>
+    <string name="settings_model_checking">檢查中…</string>
+    <string name="settings_model_not_downloaded">尚未下載（需聯網下載一次即可離線辨識）</string>
+    <string name="settings_model_downloading">下載離線模型中…</string>
+    <string name="settings_model_ready">已安裝，可離線使用</string>
+    <string name="settings_section_writing">手寫手感與紙面顯示</string>
+    <string name="auto_send_label">連續手寫</string>
+    <string name="settings_auto_send_desc">停筆後自動淨空畫布並保留候選字；續寫下筆自動送出首選字，或點選改送其他字</string>
+    <string name="settings_recog_delay_label">停筆辨識防抖延遲：%1$d ms</string>
+    <string name="settings_auto_clear_delay_label">停筆淨空畫布延遲：%1$d ms</string>
+    <string name="settings_stroke_width_label">墨水筆跡粗細：%1$.1f dp</string>
+    <string name="settings_dark_paper_title">深墨夜間模式</string>
+    <string name="settings_dark_paper_desc">低眩光炭黑紙底，適合夜間搭配閱讀器前光書寫</string>
+    <string name="settings_sent_overlay_title">畫布內顯示已送出文字</string>
+    <string name="settings_sent_overlay_desc">於手寫畫布左上角依序顯示最新 10 次送出內容，30 秒後自動淡出消失</string>
+
+    <!-- ViewModel Flash & Errors -->
+    <string name="flash_test_utf8_sent">已送出測試 UTF-8</string>
+    <string name="flash_test_hid_sent">已送出 HID Enter</string>
+    <string name="error_recognition_failed">辨識失敗</string>
+</resources>
