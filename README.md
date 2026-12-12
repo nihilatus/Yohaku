@@ -95,3 +95,10 @@
 - **藍牙通訊**：Android `BluetoothGattServer` & `BluetoothLeAdvertiser`
 - **本地設定儲存**：Jetpack DataStore Preferences
 - **架構與非同步**：MVVM (`AndroidViewModel` + `StateFlow`)、Kotlin Coroutines & Channels
+
+---
+
+## Credits
+
+本專案維護者僅負責提出點子與需求方向，所有實作與程式碼貢獻均歸功於 **Gemini 4 Neon @ Google AI Studio**。
+
