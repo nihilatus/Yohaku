@@ -46,7 +46,7 @@ class HidProtocolUtilsTest {
 
     @Test
     fun utf8ChunkerPreservesMultiByteTraditionalChineseAndJapanese() {
-        val sample = "繁體中文手寫測試、日本語入力テスト！Hello KoboDeck."
+        val sample = "繁體中文手寫測試、日本語入力テスト！Hello Momoji."
         val chunks = HidProtocolUtils.chunkUtf8ByCodePoints(sample, maxChunkBytes = 20)
 
         assertTrue(chunks.size >= 3)

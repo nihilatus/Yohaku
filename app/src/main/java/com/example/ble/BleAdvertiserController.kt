@@ -46,7 +46,7 @@ internal class BleAdvertiserController(
             .addServiceUuid(ParcelUuid(BleConstants.SERVICE_HID))
             .build()
 
-        // Scan response carries device name (+ optional 128-bit KoboDeck UUID if it fits within 31 bytes)
+        // Scan response carries device name (+ optional 128-bit Momoji UUID if it fits within 31 bytes)
         val scanResponseBuilder = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
         if (includeCustomUuid) {

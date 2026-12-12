@@ -31,7 +31,7 @@ import kotlinx.coroutines.flow.update
 
 /**
  * Dual-mode BLE Peripheral (GATT Server) coordinator designed for Linux / Kobo e-readers
- * running `kobodeck`.
+ * running `Momoji`.
  *
  * Delegates GATT service construction to [BleGattServiceFactory], BLE advertising to
  * [BleAdvertiserController], and serialized notification delivery to [BleNotificationDispatcher].
@@ -207,7 +207,7 @@ class KoboBleGattServer(
     }
 
     /**
-     * Sends recognized UTF-8 text to all subscribed `kobodeck` clients.
+     * Sends recognized UTF-8 text to all subscribed `Momoji` clients.
      * Also mirrors printable ASCII characters over HID Keyboard Report if enabled & subscribed.
      */
     fun sendText(text: String): Boolean {
@@ -328,7 +328,7 @@ class KoboBleGattServer(
     }
 
     fun sendTestUtf8Packet() {
-        sendText("測試 KoboDeck 繁體中文連線！")
+        sendText("測試 Momoji 繁體中文連線！")
     }
 
     fun sendTestHidKey() {
@@ -708,8 +708,8 @@ class KoboBleGattServer(
                 val utf8Text = String(bytes, Charsets.UTF_8)
                 appendLog(
                     BleLogDirection.RX,
-                    "KOBO-RX",
-                    "收到 kobodeck 訊息：「$utf8Text」(${bytes.size}B)",
+                    "MOMOJI-RX",
+                    "收到 Momoji 訊息：「$utf8Text」(${bytes.size}B)",
                     HidProtocolUtils.bytesToHex(bytes)
                 )
             }

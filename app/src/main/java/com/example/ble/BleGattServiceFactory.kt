@@ -37,7 +37,7 @@ internal object BleGattServiceFactory {
                 "Device Info (0x180A)" to deviceInfoService,
                 "Battery (0x180F)" to batteryService,
                 "HID over GATT (0x1812)" to hidService,
-                "KoboDeck UTF-8" to customService
+                "Momoji UTF-8" to customService
             ),
             hidReportChar = hidReportChar,
             batteryLevelChar = batteryChar,
@@ -49,7 +49,7 @@ internal object BleGattServiceFactory {
         BleConstants.SERVICE_DEVICE_INFO -> "Device Info (0x180A)"
         BleConstants.SERVICE_BATTERY -> "Battery (0x180F)"
         BleConstants.SERVICE_HID -> "HID over GATT (0x1812)"
-        customServiceUuid -> "KoboDeck UTF-8"
+        customServiceUuid -> "Momoji UTF-8"
         else -> uuid.toString().take(8)
     }
 
@@ -63,8 +63,8 @@ internal object BleGattServiceFactory {
         BleConstants.CHAR_HID_CONTROL_POINT -> "HID Ctrl (0x2A4C)"
         BleConstants.CHAR_HID_REPORT -> "HID Report (0x2A4D)"
         BleConstants.CHAR_PROTOCOL_MODE -> "Protocol Mode (0x2A4E)"
-        customTxUuid -> "KoboDeck TX"
-        customRxUuid -> "KoboDeck RX"
+        customTxUuid -> "Momoji TX"
+        customRxUuid -> "Momoji RX"
         null -> "Unknown"
         else -> uuid.toString().take(8)
     }

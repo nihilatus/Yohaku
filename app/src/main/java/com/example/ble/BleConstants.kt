@@ -3,7 +3,7 @@ package com.example.ble
 import java.util.UUID
 
 /**
- * Standard Bluetooth SIG UUIDs and KoboDeck custom UTF-8 service defaults.
+ * Standard Bluetooth SIG UUIDs and Momoji custom UTF-8 service defaults.
  */
 object BleConstants {
 
@@ -30,7 +30,7 @@ object BleConstants {
     val DESC_CCCD: UUID = sigUuid("2902")
     val DESC_REPORT_REFERENCE: UUID = sigUuid("2908")
 
-    // (B) Default Custom KoboDeck UTF-8 Transfer Service (NUS-compatible, user-configurable)
+    // (B) Default Custom Momoji UTF-8 Transfer Service (NUS-compatible, user-configurable)
     const val DEFAULT_DEVICE_NAME: String = "Yohaku"
     const val DEFAULT_KOBO_SERVICE_UUID: String = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
     const val DEFAULT_KOBO_RX_UUID: String = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -38,7 +38,7 @@ object BleConstants {
 
     // Static characteristic payloads
     val MANUFACTURER_NAME_BYTES: ByteArray = "Yohaku".toByteArray(Charsets.UTF_8)
-    val MODEL_NUMBER_BYTES: ByteArray = "KoboDeck-Pad-1".toByteArray(Charsets.UTF_8)
+    val MODEL_NUMBER_BYTES: ByteArray = "Yohaku-Pad-1".toByteArray(Charsets.UTF_8)
 
     /**
      * PnP ID (0x2A50): Vendor ID Source = USB-IF (0x02), VID = 0x1D6B (Linux Foundation generic),

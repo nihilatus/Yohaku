@@ -47,7 +47,7 @@
     <string name="action_clear">清除</string>
     <string name="action_undo">復原</string>
     <string name="action_recognize">辨識</string>
-    <string name="canvas_hint">在此手寫，停筆即時辨識並傳送至 kobodeck</string>
+    <string name="canvas_hint">在此手寫，停筆即時辨識並傳送至 Momoji</string>
     <string name="canvas_hint_select_language">初次使用請點選右上角地球圖示選擇語言並下載離線模型</string>
     <string name="canvas_hint_pending_commit">續寫下筆自動送出「%1$s」，或點選上方改選其他字</string>
     <string name="canvas_auto_send_on">連續手寫：開</string>
@@ -67,7 +67,7 @@
     <string name="symbols_open_sheet">展開完整符號表</string>
     <string name="symbols_sheet_title">%1$s符號表 · %2$s</string>
     <string name="symbols_sent_flash">已送出「%1$s」</string>
-    <string name="symbols_long_press_hint">點選傳送至 kobodeck · 長按釘選或解除常用</string>
+    <string name="symbols_long_press_hint">點選傳送至 Momoji · 長按釘選或解除常用</string>
     <string name="symbols_reset_defaults">還原預設</string>
     <string name="symbols_reset_feedback">已還原%1$s預設常用符號</string>
     <string name="symbols_pinned_feedback">已釘選「%1$s」至常用列（%2$d/%3$d）</string>
@@ -97,12 +97,12 @@
     <string name="debug_channel_utf8">UTF-8</string>
 
     <!-- Settings Screen -->
-    <string name="settings_section_ble">BLE Peripheral 與 KoboDeck UTF-8 UUID 設定</string>
+    <string name="settings_section_ble">BLE Peripheral 與 Momoji UTF-8 UUID 設定</string>
     <string name="settings_ble_description">預設同時掛載標準 HID (0x1812)、Device Info (0x180A)、Battery (0x180F) 與下方自訂 UTF-8 服務。修改後套用將立即重啟 GATT Server。</string>
     <string name="settings_device_name_label">藍牙廣播名稱</string>
-    <string name="settings_service_uuid_label">KoboDeck UTF-8 Service UUID</string>
-    <string name="settings_tx_uuid_label">TX Characteristic UUID (Notify → kobodeck)</string>
-    <string name="settings_rx_uuid_label">RX Characteristic UUID (Write ← kobodeck)</string>
+    <string name="settings_service_uuid_label">Momoji UTF-8 Service UUID</string>
+    <string name="settings_tx_uuid_label">TX Characteristic UUID (Notify → Momoji)</string>
+    <string name="settings_rx_uuid_label">RX Characteristic UUID (Write ← Momoji)</string>
     <string name="settings_uuid_invalid">請輸入合法的 128-bit UUID</string>
     <string name="settings_mirror_hid_title">純 HID 連線時輸出 ASCII 字元</string>
     <string name="settings_mirror_hid_desc">若閱讀器僅訂閱 0x2A4D HID Report，自動將英數符號轉為鍵盤碼</string>

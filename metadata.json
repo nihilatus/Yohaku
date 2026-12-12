@@ -1,6 +1,6 @@
 {
   "name": "Yohaku",
-  "description": "Yohaku (余白) — Offline handwriting pad with ML Kit recognition and dual-mode BLE HID + custom UTF-8 GATT Server for kobodeck e-ink readers.",
+  "description": "Yohaku (余白) — Offline handwriting pad with ML Kit recognition and dual-mode BLE HID + custom UTF-8 GATT Server for Momoji e-ink readers.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
