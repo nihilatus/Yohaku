@@ -59,11 +59,15 @@ fun BleStatusHeader(
     modifier: Modifier = Modifier
 ) {
     val eInk = LocalEInkColors.current
-    val client = bleState.connectedClients.firstOrNull()
+    val targetClient = bleState.activeTargetClient
+    val firstClient = bleState.connectedClients.firstOrNull()
+    val isDesync = bleState.dispatcherState is com.example.ble.BleDispatcherState.Desynchronized
 
     val statusDotColor = when {
         !bleState.hasPermissions || !bleState.bluetoothEnabled -> eInk.vermilion
-        client != null -> eInk.moss
+        isDesync -> eInk.vermilion
+        targetClient != null -> eInk.moss
+        firstClient != null -> eInk.vermilion
         bleState.advertisingState is AdvertisingState.Advertising -> eInk.vermilion
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
     }
@@ -72,10 +76,16 @@ fun BleStatusHeader(
         !bleState.bluetoothSupported -> stringResource(R.string.status_ble_unsupported)
         !bleState.hasPermissions -> stringResource(R.string.status_permission_needed)
         !bleState.bluetoothEnabled -> stringResource(R.string.status_bt_off)
-        client != null -> stringResource(R.string.status_connected_client, client.name, client.mtu)
+        isDesync -> stringResource(R.string.status_ble_desync)
+        targetClient != null -> stringResource(
+            R.string.status_connected_client,
+            targetClient.name,
+            targetClient.mtu
+        )
+        firstClient != null -> stringResource(R.string.status_unauthorized_client, firstClient.name)
         bleState.advertisingState is AdvertisingState.Starting -> stringResource(R.string.status_starting_gatt)
         bleState.advertisingState is AdvertisingState.Advertising ->
-            stringResource(R.string.status_advertising_device, bleState.activeConfig.deviceName)
+            stringResource(R.string.status_advertising_device, bleState.displayDeviceName)
         bleState.advertisingState is AdvertisingState.Error -> bleState.advertisingState.message
         else -> stringResource(R.string.status_idle)
     }
@@ -131,7 +141,7 @@ fun BleStatusHeader(
 
             BlePrimaryActionButton(
                 bleState = bleState,
-                isConnected = client != null,
+                isConnected = targetClient != null,
                 onRequestPermissions = onRequestPermissions,
                 onRequestEnableBluetooth = onRequestEnableBluetooth,
                 onToggleBle = onToggleBle

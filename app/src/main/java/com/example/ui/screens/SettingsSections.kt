@@ -54,29 +54,32 @@ import kotlin.math.roundToInt
 @Composable
 internal fun BleConfigSettingsCard(
     initialConfig: BleServerConfig,
+    systemBluetoothName: String,
     onSaveBleConfig: (BleServerConfig) -> Unit
 ) {
     val eInk = LocalEInkColors.current
 
-    var deviceName by remember { mutableStateOf(initialConfig.deviceName) }
     var serviceUuid by remember { mutableStateOf(initialConfig.customServiceUuid) }
     var txUuid by remember { mutableStateOf(initialConfig.customTxUuid) }
     var rxUuid by remember { mutableStateOf(initialConfig.customRxUuid) }
     var mirrorAscii by remember { mutableStateOf(initialConfig.mirrorAsciiOverHid) }
+    var verboseLogging by remember { mutableStateOf(initialConfig.verbosePayloadLogging) }
+    var requireEncrypted by remember { mutableStateOf(initialConfig.requireEncryptedUtf8Link) }
     var savedBanner by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialConfig) {
-        deviceName = initialConfig.deviceName
         serviceUuid = initialConfig.customServiceUuid
         txUuid = initialConfig.customTxUuid
         rxUuid = initialConfig.customRxUuid
         mirrorAscii = initialConfig.mirrorAsciiOverHid
+        verboseLogging = initialConfig.verbosePayloadLogging
+        requireEncrypted = initialConfig.requireEncryptedUtf8Link
     }
 
     val serviceValid = BleConstants.isValidUuid(serviceUuid)
     val txValid = BleConstants.isValidUuid(txUuid)
     val rxValid = BleConstants.isValidUuid(rxUuid)
-    val allValid = serviceValid && txValid && rxValid && deviceName.isNotBlank()
+    val allValid = serviceValid && txValid && rxValid
 
     SettingsSectionCard(title = stringResource(R.string.settings_section_ble)) {
         Text(
@@ -85,18 +88,30 @@ internal fun BleConfigSettingsCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        OutlinedTextField(
-            value = deviceName,
-            onValueChange = {
-                deviceName = it
-                savedBanner = false
-            },
-            label = { Text(stringResource(R.string.settings_device_name_label)) },
-            singleLine = true,
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, eInk.hairline),
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("settings_device_name_input")
-        )
+                .testTag("settings_system_bt_name_info")
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(10.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_system_bt_name_title, systemBluetoothName),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.settings_system_bt_name_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
 
         UuidTextField(
             value = serviceUuid,
@@ -142,6 +157,28 @@ internal fun BleConfigSettingsCard(
             }
         )
 
+        SettingsSwitchRow(
+            title = stringResource(R.string.settings_encrypted_utf8_title),
+            description = stringResource(R.string.settings_encrypted_utf8_desc),
+            checked = requireEncrypted,
+            testTag = "settings_encrypted_utf8_switch",
+            onCheckedChange = {
+                requireEncrypted = it
+                savedBanner = false
+            }
+        )
+
+        SettingsSwitchRow(
+            title = stringResource(R.string.settings_verbose_log_title),
+            description = stringResource(R.string.settings_verbose_log_desc),
+            checked = verboseLogging,
+            testTag = "settings_verbose_log_switch",
+            onCheckedChange = {
+                verboseLogging = it
+                savedBanner = false
+            }
+        )
+
         if (savedBanner) {
             Text(
                 text = stringResource(R.string.settings_ble_saved_banner),
@@ -158,11 +195,13 @@ internal fun BleConfigSettingsCard(
                 onClick = {
                     onSaveBleConfig(
                         BleServerConfig(
-                            deviceName = deviceName.trim(),
+                            deviceName = initialConfig.deviceName,
                             customServiceUuid = serviceUuid.trim(),
                             customTxUuid = txUuid.trim(),
                             customRxUuid = rxUuid.trim(),
-                            mirrorAsciiOverHid = mirrorAscii
+                            mirrorAsciiOverHid = mirrorAscii,
+                            verbosePayloadLogging = verboseLogging,
+                            requireEncryptedUtf8Link = requireEncrypted
                         )
                     )
                     savedBanner = true
@@ -184,7 +223,6 @@ internal fun BleConfigSettingsCard(
 
             OutlinedButton(
                 onClick = {
-                    deviceName = BleConstants.DEFAULT_DEVICE_NAME
                     serviceUuid = BleConstants.DEFAULT_KOBO_SERVICE_UUID
                     txUuid = BleConstants.DEFAULT_KOBO_TX_UUID
                     rxUuid = BleConstants.DEFAULT_KOBO_RX_UUID

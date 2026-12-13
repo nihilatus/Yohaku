@@ -65,6 +65,10 @@ fun KoboInkPadApp(
     viewModel: KoboInkPadViewModel
 ) {
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+    val activeLanguage by viewModel.activeLanguage.collectAsStateWithLifecycle()
+    val effectivePreferences = remember(preferences, activeLanguage) {
+        preferences.copy(language = activeLanguage)
+    }
     val bleState by viewModel.bleState.collectAsStateWithLifecycle()
     val bleLogs by viewModel.bleLogs.collectAsStateWithLifecycle()
     val padState by viewModel.padState.collectAsStateWithLifecycle()
@@ -76,8 +80,10 @@ fun KoboInkPadApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshBluetoothHardware()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> viewModel.onAppForegrounded()
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -143,7 +149,11 @@ fun KoboInkPadApp(
         BleDebugActions(
             onSendTestUtf8 = viewModel::sendTestUtf8Packet,
             onSendTestHid = viewModel::sendTestHidKey,
-            onClearLogs = viewModel::clearBleLogs
+            onClearLogs = viewModel::clearBleLogs,
+            onToggleTrustDevice = viewModel::setDeviceTrusted,
+            onSelectTargetDevice = viewModel::selectTargetDevice,
+            onToggleVerboseLogging = viewModel::setVerbosePayloadLogging,
+            onRecoverLink = viewModel::recoverBleLink
         )
     }
 
@@ -205,7 +215,7 @@ fun KoboInkPadApp(
                         Column(modifier = Modifier.weight(1f)) {
                             BleStatusHeader(
                                 bleState = bleState,
-                                currentLanguage = preferences.language,
+                                currentLanguage = effectivePreferences.language,
                                 modelStates = modelStates,
                                 onSelectLanguage = handleSelectLanguage,
                                 onRequestPermissions = requestBlePermissions,
@@ -217,7 +227,7 @@ fun KoboInkPadApp(
                             KoboDestinationContent(
                                 destination = destination,
                                 isExpanded = true,
-                                preferences = preferences,
+                                preferences = effectivePreferences,
                                 padState = padState,
                                 bleState = bleState,
                                 bleLogs = bleLogs,
@@ -238,7 +248,7 @@ fun KoboInkPadApp(
                         Column(modifier = Modifier.statusBarsPadding()) {
                             BleStatusHeader(
                                 bleState = bleState,
-                                currentLanguage = preferences.language,
+                                currentLanguage = effectivePreferences.language,
                                 modelStates = modelStates,
                                 onSelectLanguage = handleSelectLanguage,
                                 onRequestPermissions = requestBlePermissions,
@@ -278,7 +288,7 @@ fun KoboInkPadApp(
                     KoboDestinationContent(
                         destination = destination,
                         isExpanded = false,
-                        preferences = preferences,
+                        preferences = effectivePreferences,
                         padState = padState,
                         bleState = bleState,
                         bleLogs = bleLogs,
@@ -372,6 +382,7 @@ private fun KoboDestinationContent(
             }
             SettingsScreen(
                 preferences = preferences,
+                systemBluetoothName = bleState.displayDeviceName,
                 modelStates = modelStates,
                 actions = settingsActions,
                 modifier = settingsModifier

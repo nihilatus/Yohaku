@@ -29,7 +29,11 @@ data class HandwritingPadActions(
 data class BleDebugActions(
     val onSendTestUtf8: () -> Unit,
     val onSendTestHid: () -> Unit,
-    val onClearLogs: () -> Unit
+    val onClearLogs: () -> Unit,
+    val onToggleTrustDevice: (String, Boolean) -> Unit = { _, _ -> },
+    val onSelectTargetDevice: (String) -> Unit = {},
+    val onToggleVerboseLogging: (Boolean) -> Unit = {},
+    val onRecoverLink: () -> Unit = {}
 )
 
 @Immutable

@@ -128,5 +128,31 @@
     <!-- ViewModel Flash & Errors -->
     <string name="flash_test_utf8_sent">已送出測試 UTF-8</string>
     <string name="flash_test_hid_sent">已送出 HID Enter</string>
+    <string name="flash_test_utf8_queued">已排入測試 UTF-8 佇列（待 BLE Stack 回報）</string>
+    <string name="flash_test_hid_queued">已排入測試 HID 佇列（待 BLE Stack 回報）</string>
+    <string name="flash_ble_recovering">正在重置 BLE 傳輸連線…</string>
     <string name="error_recognition_failed">辨識失敗</string>
+
+    <!-- Reliability, Security & Trust UI -->
+    <string name="status_unauthorized_client">待授權 %1$s（請至 GATT 日誌確認）</string>
+    <string name="status_ble_desync">BLE 傳輸不同步（請重連或恢復）</string>
+    <string name="debug_packet_stats_v2">已傳 %1$d · 失敗 %2$d · %3$d B</string>
+    <string name="debug_battery_level">電池服務回報：%1$d%%（實際電量）</string>
+    <string name="debug_dispatcher_desync">傳輸不同步：%1$s</string>
+    <string name="debug_action_recover">恢復連線</string>
+    <string name="debug_verbose_logging_label">詳細封包日誌（含文字與 HEX，預設關閉）</string>
+    <string name="debug_client_trust">授權信任</string>
+    <string name="debug_client_untrust">撤銷授權</string>
+    <string name="debug_client_target_active">目前輸出目標</string>
+    <string name="debug_client_set_target">設為目標</string>
+    <string name="debug_client_unauthorized_badge">未授權</string>
+    <string name="debug_client_bonded">已配對</string>
+    <string name="debug_client_unbonded">未配對</string>
+    <string name="debug_delivery_section">最近傳輸狀態（BLE Stack 回報 ≠ 遠端確認）</string>
+    <string name="settings_system_bt_name_title">系統藍牙名稱：%1$s</string>
+    <string name="settings_system_bt_name_desc">為避免未經告知修改整支手機的藍牙名稱，Yohaku 不再改寫系統藍牙名稱；廣播將沿用系統設定並透過 HID 與 Momoji Service UUID 辨識。</string>
+    <string name="settings_verbose_log_title">啟用詳細封包除錯日誌</string>
+    <string name="settings_verbose_log_desc">預設僅記錄位元組數與遮罩位址以保護手寫隱私；開啟後才會在除錯日誌顯示文字內容與 HEX</string>
+    <string name="settings_encrypted_utf8_title">自訂 UTF-8 通道要求加密連線</string>
+    <string name="settings_encrypted_utf8_desc">啟用後 RX 寫入與 TX CCCD 將要求已配對加密連線（若特定 Kobo 機型連線異常請關閉）</string>
 </resources>

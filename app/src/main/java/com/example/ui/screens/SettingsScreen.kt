@@ -21,7 +21,8 @@ fun SettingsScreen(
     preferences: AppPreferences,
     modelStates: Map<InkLanguage, ModelDownloadState>,
     actions: SettingsActions,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    systemBluetoothName: String = preferences.bleConfig.deviceName
 ) {
     Column(
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -32,6 +33,7 @@ fun SettingsScreen(
     ) {
         BleConfigSettingsCard(
             initialConfig = preferences.bleConfig,
+            systemBluetoothName = systemBluetoothName,
             onSaveBleConfig = actions.onSaveBleConfig
         )
 

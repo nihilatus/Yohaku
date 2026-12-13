@@ -15,13 +15,21 @@ internal data class BuiltGattServices(
 /**
  * Builds the 4 primary BLE GATT services exposed to Kobo / Linux hosts and formats UUID labels
  * for diagnostic logging.
+ *
+ * Security hardening:
+ * - Momoji TX characteristic exposes ONLY `PROPERTY_NOTIFY` (no `PROPERTY_READ` / `PERMISSION_READ`),
+ *   preventing unauthorized clients from polling previously transmitted handwriting text.
+ * - Optional encrypted link permissions (`requireEncryptedUtf8Link`) can be enabled on the
+ *   Momoji RX characteristic and TX CCCD while defaulting to standard permissions for broad
+ *   Kobo/BlueZ compatibility.
  */
 internal object BleGattServiceFactory {
 
     fun buildAll(
         customServiceUuid: UUID,
         customTxUuid: UUID,
-        customRxUuid: UUID
+        customRxUuid: UUID,
+        requireEncryptedUtf8Link: Boolean = false
     ): BuiltGattServices {
         val deviceInfoService = buildDeviceInfoService()
         val (batteryService, batteryChar) = buildBatteryService()
@@ -29,7 +37,8 @@ internal object BleGattServiceFactory {
         val (customService, customTxChar) = buildCustomUtf8Service(
             customServiceUuid = customServiceUuid,
             customTxUuid = customTxUuid,
-            customRxUuid = customRxUuid
+            customRxUuid = customRxUuid,
+            requireEncryptedLink = requireEncryptedUtf8Link
         )
 
         return BuiltGattServices(
@@ -106,7 +115,7 @@ internal object BleGattServiceFactory {
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ
         ).apply {
-            addDescriptor(createCccdDescriptor())
+            addDescriptor(createCccdDescriptor(encrypted = false))
         }
         service.addCharacteristic(battery)
         return service to battery
@@ -143,7 +152,7 @@ internal object BleGattServiceFactory {
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ
         ).apply {
-            addDescriptor(createCccdDescriptor())
+            addDescriptor(createCccdDescriptor(encrypted = false))
             addDescriptor(
                 BluetoothGattDescriptor(
                     BleConstants.DESC_REPORT_REFERENCE,
@@ -163,34 +172,45 @@ internal object BleGattServiceFactory {
     private fun buildCustomUtf8Service(
         customServiceUuid: UUID,
         customTxUuid: UUID,
-        customRxUuid: UUID
+        customRxUuid: UUID,
+        requireEncryptedLink: Boolean
     ): Pair<BluetoothGattService, BluetoothGattCharacteristic> {
         val service = BluetoothGattService(
             customServiceUuid,
             BluetoothGattService.SERVICE_TYPE_PRIMARY
         )
+        // Notify-only: intentionally no PROPERTY_READ or PERMISSION_READ so unauthorized peers
+        // cannot read cached text over GATT.
         val txChar = BluetoothGattCharacteristic(
             customTxUuid,
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            0
         ).apply {
-            addDescriptor(createCccdDescriptor())
+            addDescriptor(createCccdDescriptor(encrypted = requireEncryptedLink))
+        }
+        val rxPermissions = if (requireEncryptedLink) {
+            BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED
+        } else {
+            BluetoothGattCharacteristic.PERMISSION_WRITE
         }
         val rxChar = BluetoothGattCharacteristic(
             customRxUuid,
             BluetoothGattCharacteristic.PROPERTY_WRITE or
                 BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_WRITE
+            rxPermissions
         )
         service.addCharacteristic(txChar)
         service.addCharacteristic(rxChar)
         return service to txChar
     }
 
-    private fun createCccdDescriptor(): BluetoothGattDescriptor {
-        return BluetoothGattDescriptor(
-            BleConstants.DESC_CCCD,
+    private fun createCccdDescriptor(encrypted: Boolean): BluetoothGattDescriptor {
+        val permissions = if (encrypted) {
+            BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or
+                BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
+        } else {
             BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
-        )
+        }
+        return BluetoothGattDescriptor(BleConstants.DESC_CCCD, permissions)
     }
 }

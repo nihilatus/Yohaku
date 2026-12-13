@@ -14,16 +14,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -37,9 +41,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ble.AdvertisingState
+import com.example.ble.BleBondState
+import com.example.ble.BleDeliveryStatus
+import com.example.ble.BleDispatcherState
 import com.example.ble.BleLogDirection
 import com.example.ble.BleLogEntry
 import com.example.ble.BleServerState
+import com.example.ble.BleTransmissionRecord
+import com.example.ble.ConnectedBleClient
 import com.example.ui.BleDebugActions
 import com.example.ui.theme.LocalEInkColors
 import com.example.ui.theme.PacketMonoFamily
@@ -60,96 +69,129 @@ fun BleDebugScreen(
 ) {
     val eInk = LocalEInkColors.current
 
-    Column(
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .testTag("ble_debug_log_list")
     ) {
-        GattServerSummaryCard(bleState = bleState)
+        item(key = "summary_card") {
+            GattServerSummaryCard(
+                bleState = bleState,
+                actions = actions
+            )
+        }
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            DebugActionButton(
-                label = stringResource(R.string.debug_send_test_utf8),
-                icon = Icons.Outlined.Send,
-                testTag = "debug_test_utf8_button",
-                onClick = actions.onSendTestUtf8,
-                modifier = Modifier.weight(1f)
-            )
-            DebugActionButton(
-                label = stringResource(R.string.debug_send_test_hid),
-                icon = Icons.Outlined.Keyboard,
-                testTag = "debug_test_hid_button",
-                onClick = actions.onSendTestHid,
-                modifier = Modifier.weight(1f)
-            )
-            Surface(
-                onClick = actions.onClearLogs,
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(1.dp, eInk.hairline),
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("debug_clear_logs_button")
+        item(key = "action_buttons") {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
-                    Icon(
-                        imageVector = Icons.Outlined.DeleteSweep,
-                        contentDescription = stringResource(R.string.debug_clear),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
-                    )
+                DebugActionButton(
+                    label = stringResource(R.string.debug_send_test_utf8),
+                    icon = Icons.Outlined.Send,
+                    testTag = "debug_test_utf8_button",
+                    onClick = actions.onSendTestUtf8,
+                    modifier = Modifier.weight(1f)
+                )
+                DebugActionButton(
+                    label = stringResource(R.string.debug_send_test_hid),
+                    icon = Icons.Outlined.Keyboard,
+                    testTag = "debug_test_hid_button",
+                    onClick = actions.onSendTestHid,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    onClick = actions.onClearLogs,
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, eInk.hairline),
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("debug_clear_logs_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteSweep,
+                            contentDescription = stringResource(R.string.debug_clear),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
 
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            shape = MaterialTheme.shapes.medium,
-            color = eInk.canvasPaper,
-            border = BorderStroke(1.dp, eInk.hairline)
-        ) {
-            if (logs.isEmpty()) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp)
+        // Privacy-first diagnostic logging switch
+        item(key = "verbose_logging_row") {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.debug_verbose_logging_label),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = bleState.activeConfig.verbosePayloadLogging,
+                    onCheckedChange = actions.onToggleVerboseLogging,
+                    colors = SwitchDefaults.colors(checkedTrackColor = eInk.vermilion),
+                    modifier = Modifier.testTag("debug_verbose_logging_switch")
+                )
+            }
+        }
+
+        if (logs.isEmpty()) {
+            item(key = "empty_logs") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = eInk.canvasPaper,
+                    border = BorderStroke(1.dp, eInk.hairline)
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.BugReport,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.size(32.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.debug_empty),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.BugReport,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.debug_empty),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("ble_debug_log_list")
+            }
+        } else {
+            items(logs, key = { it.id }) { entry ->
+                val formattedTime = LogTimeFormatter.format(
+                    Instant.ofEpochMilli(entry.timestampMs).atZone(ZoneId.systemDefault())
+                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.small,
+                    color = eInk.canvasPaper,
+                    border = BorderStroke(1.dp, eInk.hairline)
                 ) {
-                    items(logs, key = { it.id }) { entry ->
-                        val formattedTime = LogTimeFormatter.format(
-                            Instant.ofEpochMilli(entry.timestampMs).atZone(ZoneId.systemDefault())
-                        )
+                    Box(modifier = Modifier.padding(10.dp)) {
                         BleLogRow(entry = entry, timeText = formattedTime)
                     }
                 }
@@ -159,7 +201,10 @@ fun BleDebugScreen(
 }
 
 @Composable
-private fun GattServerSummaryCard(bleState: BleServerState) {
+private fun GattServerSummaryCard(
+    bleState: BleServerState,
+    actions: BleDebugActions
+) {
     val eInk = LocalEInkColors.current
 
     Surface(
@@ -184,12 +229,14 @@ private fun GattServerSummaryCard(bleState: BleServerState) {
                 )
                 Text(
                     text = stringResource(
-                        R.string.debug_packet_stats,
+                        R.string.debug_packet_stats_v2,
                         bleState.totalPacketsSent,
+                        bleState.totalPacketsFailed,
                         bleState.totalBytesSent
                     ),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = PacketMonoFamily),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("debug_packet_stats")
                 )
             }
 
@@ -202,6 +249,7 @@ private fun GattServerSummaryCard(bleState: BleServerState) {
                     } else {
                         stringResource(R.string.debug_adv_name_only)
                     }
+
                 is AdvertisingState.Error -> stringResource(R.string.debug_adv_error, adv.message)
             }
             Text(
@@ -225,49 +273,259 @@ private fun GattServerSummaryCard(bleState: BleServerState) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            HorizontalDivider(color = eInk.hairline)
-
-            if (bleState.connectedClients.isEmpty()) {
+            bleState.batteryLevelPercent?.let { pct ->
                 Text(
-                    text = stringResource(R.string.debug_no_clients, bleState.activeConfig.deviceName),
-                    style = MaterialTheme.typography.bodySmall,
+                    text = stringResource(R.string.debug_battery_level, pct),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = PacketMonoFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    bleState.connectedClients.forEach { client ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${client.name} (${client.address})",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = stringResource(
-                                        R.string.debug_client_mtu,
-                                        client.mtu,
-                                        client.maxPayloadBytes
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = PacketMonoFamily),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+            }
+
+            // Desynchronized or transmission error banner with recovery action
+            val desync = bleState.dispatcherState as? BleDispatcherState.Desynchronized
+            val errBanner = desync?.let { stringResource(R.string.debug_dispatcher_desync, it.reason) }
+                ?: bleState.lastTransmissionError
+            if (errBanner != null) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = eInk.vermilionContainer,
+                    border = BorderStroke(1.dp, eInk.vermilion),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("debug_error_banner")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = errBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = eInk.onVermilionContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (desync != null) {
+                            Surface(
+                                onClick = actions.onRecoverLink,
+                                shape = MaterialTheme.shapes.extraSmall,
+                                color = eInk.vermilion,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 36.dp)
+                                    .testTag("debug_recover_link_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Refresh,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.debug_action_recover),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White
+                                    )
+                                }
                             }
-                            SubscriptionMiniChips(
-                                hidSubscribed = client.hidSubscribed,
-                                utf8Subscribed = client.utf8Subscribed
-                            )
                         }
                     }
                 }
             }
+
+            HorizontalDivider(color = eInk.hairline)
+
+            if (bleState.connectedClients.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.debug_no_clients, bleState.displayDeviceName),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    bleState.connectedClients.forEach { client ->
+                        ConnectedClientRow(
+                            client = client,
+                            onToggleTrust = { actions.onToggleTrustDevice(client.address, !client.isTrusted) },
+                            onSelectTarget = { actions.onSelectTargetDevice(client.address) }
+                        )
+                    }
+                }
+            }
+
+            if (bleState.recentDeliveries.isNotEmpty()) {
+                HorizontalDivider(color = eInk.hairline)
+                Text(
+                    text = stringResource(R.string.debug_delivery_section),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("debug_recent_deliveries")
+                ) {
+                    items(bleState.recentDeliveries.take(6), key = { it.id }) { rec ->
+                        DeliveryStatusChip(record = rec)
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun ConnectedClientRow(
+    client: ConnectedBleClient,
+    onToggleTrust: () -> Unit,
+    onSelectTarget: () -> Unit
+) {
+    val eInk = LocalEInkColors.current
+    val bondLabel = when (client.bondState) {
+        BleBondState.BONDED -> stringResource(R.string.debug_client_bonded)
+        BleBondState.NONE -> stringResource(R.string.debug_client_unbonded)
+        BleBondState.BONDING -> "BONDING"
+        BleBondState.UNKNOWN -> "—"
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("debug_client_row_${client.maskedAddress}")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${client.name} (${client.maskedAddress})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${stringResource(R.string.debug_client_mtu, client.mtu, client.maxPayloadBytes)} · $bondLabel",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = PacketMonoFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            SubscriptionMiniChips(
+                hidSubscribed = client.hidSubscribed,
+                utf8Subscribed = client.utf8Subscribed
+            )
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Surface(
+                onClick = onToggleTrust,
+                shape = MaterialTheme.shapes.extraSmall,
+                color = if (client.isTrusted) MaterialTheme.colorScheme.surfaceVariant else eInk.vermilionContainer,
+                border = BorderStroke(1.dp, if (client.isTrusted) eInk.hairline else eInk.vermilion),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 36.dp)
+                    .testTag("debug_trust_button_${client.maskedAddress}")
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text(
+                        text = if (client.isTrusted) {
+                            stringResource(R.string.debug_client_untrust)
+                        } else {
+                            stringResource(R.string.debug_client_trust)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (client.isTrusted) MaterialTheme.colorScheme.onSurface else eInk.onVermilionContainer
+                    )
+                }
+            }
+
+            if (client.isTrusted) {
+                Surface(
+                    onClick = onSelectTarget,
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = if (client.isSelectedTarget) eInk.mossContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, if (client.isSelectedTarget) eInk.moss else eInk.hairline),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 36.dp)
+                        .testTag("debug_target_button_${client.maskedAddress}")
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                        Text(
+                            text = if (client.isSelectedTarget) {
+                                stringResource(R.string.debug_client_target_active)
+                            } else {
+                                stringResource(R.string.debug_client_set_target)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (client.isSelectedTarget) eInk.onMossContainer else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            } else {
+                MiniChannelPill(
+                    label = stringResource(R.string.debug_client_unauthorized_badge),
+                    active = false,
+                    activeBg = eInk.vermilionContainer,
+                    activeFg = eInk.onVermilionContainer
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeliveryStatusChip(record: BleTransmissionRecord) {
+    val eInk = LocalEInkColors.current
+    val (bg, fg, label) = when (record.status) {
+        BleDeliveryStatus.QUEUED -> Triple(
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            "tx#${record.id} QUEUED"
+        )
+        BleDeliveryStatus.TRANSMITTING -> Triple(
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer,
+            "tx#${record.id} TX…"
+        )
+        BleDeliveryStatus.TRANSMITTED -> Triple(
+            eInk.mossContainer,
+            eInk.onMossContainer,
+            "tx#${record.id} STACK-OK"
+        )
+        BleDeliveryStatus.ACKNOWLEDGED -> Triple(
+            eInk.mossContainer,
+            eInk.onMossContainer,
+            "tx#${record.id} ACK"
+        )
+        BleDeliveryStatus.FAILED -> Triple(
+            eInk.vermilionContainer,
+            eInk.onVermilionContainer,
+            "tx#${record.id} FAIL"
+        )
+    }
+    Surface(
+        shape = MaterialTheme.shapes.extraSmall,
+        color = bg,
+        border = BorderStroke(1.dp, eInk.hairline)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = PacketMonoFamily),
+            color = fg,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
     }
 }
 

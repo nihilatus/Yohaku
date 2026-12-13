@@ -2,9 +2,30 @@ package com.example.ink
 
 import com.example.ble.ControlKey
 
+/**
+ * Immutable snapshot captured right before starting async handwriting recognition.
+ * Results are accepted ONLY if the current canvas revision and active language still match.
+ */
+data class RecognitionSnapshot(
+    val strokeRevision: Long,
+    val language: InkLanguage,
+    val strokes: List<InkStroke>,
+    val preContext: String,
+    val canvasWidth: Float,
+    val canvasHeight: Float
+)
+
+data class RecognitionApplyResult(
+    val state: HandwritingUiState,
+    val accepted: Boolean
+)
+
 data class HandwritingUiState(
     val strokes: List<InkStroke> = emptyList(),
     val activeStrokePoints: List<InkPoint> = emptyList(),
+    val strokeRevision: Long = 0L,
+    val recognizedRevision: Long? = null,
+    val recognizedLanguage: InkLanguage? = null,
     val recognitionState: RecognitionResultState = RecognitionResultState.Idle,
     val isPendingCommit: Boolean = false,
     val autoSendProgress: Float = 0f,
@@ -31,8 +52,8 @@ data class HandwritingTransition(
 )
 
 /**
- * Pure state reducer encapsulating handwriting strokes, pending-commit auto-send transitions,
- * control-key context tracking, and sent-overlay history pruning.
+ * Pure state reducer encapsulating handwriting strokes, stroke-revision concurrency guards,
+ * pending-commit auto-send transitions, control-key context tracking, and sent-overlay pruning.
  */
 object HandwritingStateReducer {
 
@@ -46,6 +67,105 @@ object HandwritingStateReducer {
         } else {
             state
         }
+    }
+
+    fun captureRecognitionSnapshot(
+        state: HandwritingUiState,
+        activeLanguage: InkLanguage
+    ): RecognitionSnapshot? {
+        if (state.strokes.isEmpty() || state.activeStrokePoints.isNotEmpty()) return null
+        return RecognitionSnapshot(
+            strokeRevision = state.strokeRevision,
+            language = activeLanguage,
+            strokes = state.strokes,
+            preContext = state.recognitionPreContext,
+            canvasWidth = state.canvasWidth,
+            canvasHeight = state.canvasHeight
+        )
+    }
+
+    fun onRecognitionStarted(
+        state: HandwritingUiState,
+        snapshot: RecognitionSnapshot,
+        activeLanguage: InkLanguage
+    ): HandwritingUiState {
+        if (!isSnapshotStillValid(state, snapshot, activeLanguage)) return state
+        return state.copy(
+            recognitionState = RecognitionResultState.Recognizing,
+            autoSendProgress = 0f
+        )
+    }
+
+    fun onRecognitionSuccess(
+        state: HandwritingUiState,
+        snapshot: RecognitionSnapshot,
+        activeLanguage: InkLanguage,
+        candidates: List<String>
+    ): RecognitionApplyResult {
+        if (!isSnapshotStillValid(state, snapshot, activeLanguage)) {
+            return RecognitionApplyResult(state = state, accepted = false)
+        }
+        return RecognitionApplyResult(
+            state = state.copy(
+                recognitionState = RecognitionResultState.Candidates(candidates),
+                recognizedRevision = snapshot.strokeRevision,
+                recognizedLanguage = snapshot.language,
+                isPendingCommit = false,
+                autoSendProgress = 0f
+            ),
+            accepted = true
+        )
+    }
+
+    fun onRecognitionFailure(
+        state: HandwritingUiState,
+        snapshot: RecognitionSnapshot,
+        activeLanguage: InkLanguage,
+        errorMessage: String
+    ): RecognitionApplyResult {
+        if (!isSnapshotStillValid(state, snapshot, activeLanguage)) {
+            return RecognitionApplyResult(state = state, accepted = false)
+        }
+        return RecognitionApplyResult(
+            state = state.copy(
+                recognitionState = RecognitionResultState.Error(errorMessage),
+                recognizedRevision = null,
+                recognizedLanguage = null,
+                isPendingCommit = false,
+                autoSendProgress = 0f
+            ),
+            accepted = true
+        )
+    }
+
+    fun onLanguageChanged(state: HandwritingUiState): HandwritingTransition {
+        val nextRevision = state.strokeRevision + 1L
+        val nextState = if (state.isPendingCommit) {
+            state.copy(
+                strokes = emptyList(),
+                activeStrokePoints = emptyList(),
+                strokeRevision = nextRevision,
+                recognizedRevision = null,
+                recognizedLanguage = null,
+                recognitionState = RecognitionResultState.Idle,
+                isPendingCommit = false,
+                autoSendProgress = 0f
+            )
+        } else {
+            state.copy(
+                strokeRevision = nextRevision,
+                recognizedRevision = null,
+                recognizedLanguage = null,
+                recognitionState = RecognitionResultState.Idle,
+                isPendingCommit = false,
+                autoSendProgress = 0f
+            )
+        }
+        return HandwritingTransition(
+            state = nextState,
+            shouldScheduleRecognition = false,
+            shouldCancelTimers = true
+        )
     }
 
     fun onStrokeStart(
@@ -70,6 +190,9 @@ object HandwritingStateReducer {
 
         nextState = nextState.copy(
             activeStrokePoints = listOf(InkPoint(x, y, strokeTimestampMs)),
+            strokeRevision = nextState.strokeRevision + 1L,
+            recognizedRevision = if (shouldCommitPending) null else nextState.recognizedRevision,
+            recognizedLanguage = if (shouldCommitPending) null else nextState.recognizedLanguage,
             autoSendProgress = 0f,
             isPendingCommit = false,
             recognitionState = if (shouldCommitPending) {
@@ -100,7 +223,8 @@ object HandwritingStateReducer {
             if (dx * dx + dy * dy < MIN_POINT_DISTANCE_SQ) return state
         }
         return state.copy(
-            activeStrokePoints = state.activeStrokePoints + InkPoint(x, y, timestampMs)
+            activeStrokePoints = state.activeStrokePoints + InkPoint(x, y, timestampMs),
+            strokeRevision = state.strokeRevision + 1L
         )
     }
 
@@ -111,6 +235,7 @@ object HandwritingStateReducer {
         val nextState = state.copy(
             strokes = state.strokes + InkStroke(state.activeStrokePoints),
             activeStrokePoints = emptyList(),
+            strokeRevision = state.strokeRevision + 1L,
             isPendingCommit = false
         )
         return HandwritingTransition(
@@ -124,6 +249,9 @@ object HandwritingStateReducer {
         val nextState = state.copy(
             strokes = updated,
             activeStrokePoints = emptyList(),
+            strokeRevision = state.strokeRevision + 1L,
+            recognizedRevision = null,
+            recognizedLanguage = null,
             isPendingCommit = false,
             autoSendProgress = 0f,
             recognitionState = if (updated.isEmpty()) {
@@ -144,6 +272,9 @@ object HandwritingStateReducer {
             state = state.copy(
                 strokes = emptyList(),
                 activeStrokePoints = emptyList(),
+                strokeRevision = state.strokeRevision + 1L,
+                recognizedRevision = null,
+                recognizedLanguage = null,
                 recognitionState = RecognitionResultState.Idle,
                 isPendingCommit = false,
                 autoSendProgress = 0f
@@ -154,9 +285,22 @@ object HandwritingStateReducer {
 
     fun onAutoClearCountdownFinished(
         state: HandwritingUiState,
-        autoSendEnabled: Boolean
+        autoSendEnabled: Boolean,
+        expectedRevision: Long? = null,
+        expectedLanguage: InkLanguage? = null
     ): HandwritingUiState {
+        val revisionValid = when {
+            expectedRevision != null ->
+                state.strokeRevision == expectedRevision && state.recognizedRevision == expectedRevision
+            state.recognizedRevision != null ->
+                state.recognizedRevision == state.strokeRevision
+            else -> true
+        }
+        val languageValid = expectedLanguage == null || state.recognizedLanguage == expectedLanguage
+
         val readyToPendingCommit = autoSendEnabled &&
+            revisionValid &&
+            languageValid &&
             state.strokes.isNotEmpty() &&
             state.activeStrokePoints.isEmpty() &&
             state.candidates.isNotEmpty()
@@ -168,7 +312,7 @@ object HandwritingStateReducer {
                 isPendingCommit = true
             )
         } else {
-            state
+            state.copy(autoSendProgress = 0f)
         }
     }
 
@@ -183,6 +327,9 @@ object HandwritingStateReducer {
         val cleared = recorded.copy(
             strokes = emptyList(),
             activeStrokePoints = emptyList(),
+            strokeRevision = recorded.strokeRevision + 1L,
+            recognizedRevision = null,
+            recognizedLanguage = null,
             recognitionState = RecognitionResultState.Idle,
             isPendingCommit = false,
             autoSendProgress = 0f
@@ -224,6 +371,9 @@ object HandwritingStateReducer {
                 state = state.copy(
                     strokes = emptyList(),
                     activeStrokePoints = emptyList(),
+                    strokeRevision = state.strokeRevision + 1L,
+                    recognizedRevision = null,
+                    recognizedLanguage = null,
                     recognitionState = RecognitionResultState.Idle,
                     isPendingCommit = false,
                     autoSendProgress = 0f
@@ -302,6 +452,17 @@ object HandwritingStateReducer {
         )
     }
 
+    private fun isSnapshotStillValid(
+        state: HandwritingUiState,
+        snapshot: RecognitionSnapshot,
+        activeLanguage: InkLanguage
+    ): Boolean {
+        return state.strokeRevision == snapshot.strokeRevision &&
+            activeLanguage == snapshot.language &&
+            state.activeStrokePoints.isEmpty() &&
+            state.strokes.isNotEmpty()
+    }
+
     private fun commitPendingCandidate(
         state: HandwritingUiState,
         nowMs: Long,
@@ -315,6 +476,9 @@ object HandwritingStateReducer {
             state
         }
         val cleared = recorded.copy(
+            strokeRevision = recorded.strokeRevision + 1L,
+            recognizedRevision = null,
+            recognizedLanguage = null,
             recognitionState = RecognitionResultState.Idle,
             isPendingCommit = false,
             autoSendProgress = 0f

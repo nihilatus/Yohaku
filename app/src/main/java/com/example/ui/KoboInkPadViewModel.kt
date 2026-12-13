@@ -5,7 +5,9 @@ import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.ble.BleEnqueueResult
 import com.example.ble.BleLogEntry
+import com.example.ble.BleRejectReason
 import com.example.ble.BleServerConfig
 import com.example.ble.BleServerState
 import com.example.ble.ControlKey
@@ -13,15 +15,12 @@ import com.example.ble.KoboBleGattServer
 import com.example.data.AppPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.ink.DigitalInkManager
-import com.example.ink.HandwritingStateReducer
-import com.example.ink.HandwritingTransition
+import com.example.ink.HandwritingRecognitionCoordinator
 import com.example.ink.HandwritingUiState
 import com.example.ink.InkLanguage
 import com.example.ink.ModelDownloadState
 import com.example.ink.PinToggleResult
 import com.example.ink.PinnedSymbolManager
-import com.example.ink.RecognitionResultState
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +28,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class KoboDestination(@StringRes val labelRes: Int) {
@@ -54,20 +52,57 @@ class KoboInkPadViewModel(application: Application) : AndroidViewModel(applicati
     val bleLogs: StateFlow<List<BleLogEntry>> = bleServer.logs
     val modelStates: StateFlow<Map<InkLanguage, ModelDownloadState>> = inkManager.modelStates
 
-    private val _padState = MutableStateFlow(HandwritingUiState())
-    val padState: StateFlow<HandwritingUiState> = _padState.asStateFlow()
+    private var flashClearJob: Job? = null
+
+    private val coordinator = HandwritingRecognitionCoordinator(
+        scope = viewModelScope,
+        engine = inkManager,
+        recognitionDelayMsProvider = { preferences.value.recognitionDelayMs },
+        autoSendEnabledProvider = { preferences.value.autoSendEnabled },
+        autoSendDelayMsProvider = { preferences.value.autoSendDelayMs },
+        recognitionFailedFallbackProvider = {
+            getApplication<Application>().getString(R.string.error_recognition_failed)
+        },
+        onSendText = { text ->
+            val result = bleServer.sendText(text)
+            if (result is BleEnqueueResult.Rejected && result.reason != BleRejectReason.NO_CONNECTED_CLIENT) {
+                triggerFlash(result.message)
+            }
+        },
+        onSendControlKey = { key ->
+            val result = bleServer.sendControlKey(key)
+            if (result is BleEnqueueResult.Rejected && result.reason != BleRejectReason.NO_CONNECTED_CLIENT) {
+                triggerFlash(result.message)
+            }
+        },
+        onFlash = ::triggerFlash
+    )
+
+    val padState: StateFlow<HandwritingUiState> = coordinator.padState
+    val activeLanguage: StateFlow<InkLanguage> = coordinator.activeLanguage
 
     private val _currentDestination = MutableStateFlow(KoboDestination.PAD)
     val currentDestination: StateFlow<KoboDestination> = _currentDestination.asStateFlow()
 
-    private var recognizeDebounceJob: Job? = null
-    private var autoSendCountdownJob: Job? = null
-    private var flashClearJob: Job? = null
-    private val nextSentEntryId = AtomicLong(1L)
+    @Volatile
+    private var hasSyncedInitialLanguage = false
 
     init {
         viewModelScope.launch {
             inkManager.checkAllModels()
+        }
+        viewModelScope.launch {
+            preferencesRepo.preferencesFlow.collect { prefs ->
+                if (!hasSyncedInitialLanguage) {
+                    hasSyncedInitialLanguage = true
+                    coordinator.syncLanguageFromPreferences(prefs.language)
+                }
+                bleServer.updateLiveConfig(prefs.bleConfig)
+                bleServer.syncTrustPreferences(
+                    trustedAddresses = prefs.trustedBleDevices,
+                    selectedTarget = prefs.selectedBleTarget
+                )
+            }
         }
     }
 
@@ -85,11 +120,20 @@ class KoboInkPadViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // BLE Hardware & Permission Facade (keeps bleServer encapsulated)
+    // Lifecycle & BLE Hardware Facade
     fun requiredBlePermissions(): Array<String> = bleServer.requiredPermissions()
 
     fun refreshBluetoothHardware() {
         bleServer.refreshHardwareState()
+    }
+
+    fun onAppForegrounded() {
+        bleServer.onAppForegrounded()
+    }
+
+    fun onAppBackgrounded() {
+        coordinator.onAppBackgrounded()
+        bleServer.onAppBackgrounded()
     }
 
     fun onBluetoothAuthorizationChanged() {
@@ -107,105 +151,110 @@ class KoboInkPadViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // Handwriting & Input Actions
-    fun updateCanvasSize(width: Float, height: Float) {
-        _padState.update { HandwritingStateReducer.updateCanvasSize(it, width, height) }
-    }
-
-    fun onStrokeStart(x: Float, y: Float, timestampMs: Long) {
-        val transition = HandwritingStateReducer.onStrokeStart(
-            state = _padState.value,
-            x = x,
-            y = y,
-            strokeTimestampMs = timestampMs,
-            nowMs = System.currentTimeMillis(),
-            nextEntryId = nextSentEntryId::getAndIncrement
-        )
-        applyTransition(transition)
-    }
-
-    fun onStrokeMove(x: Float, y: Float, timestampMs: Long) {
-        _padState.update { HandwritingStateReducer.onStrokeMove(it, x, y, timestampMs) }
-    }
-
-    fun onStrokeEnd() {
-        applyTransition(HandwritingStateReducer.onStrokeEnd(_padState.value))
-    }
-
-    fun undoLastStroke() {
-        applyTransition(HandwritingStateReducer.undoLastStroke(_padState.value))
-    }
-
-    fun clearCanvas() {
-        applyTransition(HandwritingStateReducer.clearCanvas(_padState.value))
-    }
-
-    fun triggerImmediateRecognition() {
-        cancelTimers()
+    fun setDeviceTrusted(address: String, trusted: Boolean) {
+        val updated = bleServer.setDeviceTrusted(address, trusted)
+        val target = bleState.value.selectedTargetAddress
         viewModelScope.launch {
-            runRecognitionNow(allowAutoClear = false)
+            preferencesRepo.updateTrustedDevices(updated, target)
         }
     }
 
+    fun selectTargetDevice(address: String) {
+        if (bleServer.selectTargetDevice(address)) {
+            val trusted = bleState.value.trustedDeviceAddresses
+            viewModelScope.launch {
+                preferencesRepo.updateTrustedDevices(trusted, address)
+            }
+        }
+    }
+
+    fun setVerbosePayloadLogging(enabled: Boolean) {
+        val nextConfig = preferences.value.bleConfig.copy(verbosePayloadLogging = enabled)
+        bleServer.updateLiveConfig(nextConfig)
+        viewModelScope.launch {
+            preferencesRepo.setVerbosePayloadLogging(enabled)
+        }
+    }
+
+    fun recoverBleLink() {
+        bleServer.recoverDesynchronizedLink()
+        triggerFlash(getApplication<Application>().getString(R.string.flash_ble_recovering))
+    }
+
+    // Handwriting & Input Actions
+    fun updateCanvasSize(width: Float, height: Float) {
+        coordinator.updateCanvasSize(width, height)
+    }
+
+    fun onStrokeStart(x: Float, y: Float, timestampMs: Long) {
+        coordinator.onStrokeStart(x, y, timestampMs)
+    }
+
+    fun onStrokeMove(x: Float, y: Float, timestampMs: Long) {
+        coordinator.onStrokeMove(x, y, timestampMs)
+    }
+
+    fun onStrokeEnd() {
+        coordinator.onStrokeEnd()
+    }
+
+    fun undoLastStroke() {
+        coordinator.undoLastStroke()
+    }
+
+    fun clearCanvas() {
+        coordinator.clearCanvas()
+    }
+
+    fun triggerImmediateRecognition() {
+        coordinator.triggerImmediateRecognition(allowAutoClear = false)
+    }
+
     fun selectCandidateAndSend(text: String) {
-        val transition = HandwritingStateReducer.selectCandidate(
-            state = _padState.value,
-            text = text,
-            nowMs = System.currentTimeMillis(),
-            nextEntryId = nextSentEntryId::getAndIncrement
-        )
-        applyTransition(transition)
+        coordinator.selectCandidateAndSend(text)
     }
 
     fun sendPunctuation(symbol: String) {
-        val transition = HandwritingStateReducer.sendPunctuation(
-            state = _padState.value,
-            symbol = symbol,
-            nowMs = System.currentTimeMillis(),
-            nextEntryId = nextSentEntryId::getAndIncrement
-        )
-        applyTransition(transition)
+        coordinator.sendPunctuation(symbol)
     }
 
     fun sendControlKey(key: ControlKey) {
-        val transition = HandwritingStateReducer.onControlKey(
-            state = _padState.value,
-            key = key,
-            nowMs = System.currentTimeMillis(),
-            nextEntryId = nextSentEntryId::getAndIncrement
-        )
-        applyTransition(transition)
+        coordinator.sendControlKey(key)
     }
 
     fun pruneExpiredSentEntries(cutoffTimestampMs: Long) {
-        _padState.update { HandwritingStateReducer.pruneExpiredSentEntries(it, cutoffTimestampMs) }
+        coordinator.pruneExpiredSentEntries(cutoffTimestampMs)
     }
 
     // Language, Symbols & Offline Models
     fun selectLanguage(language: InkLanguage) {
+        // Update authoritative language synchronously and invalidate any in-flight recognition
+        // before DataStore finishes writing asynchronously.
+        hasSyncedInitialLanguage = true
+        coordinator.onLanguageSelected(language)
+
         viewModelScope.launch {
             preferencesRepo.setLanguageAndDefaultWidth(language)
             val state = modelStates.value[language]
             if (state !is ModelDownloadState.Ready) {
                 inkManager.checkModel(language)
             }
-            if (_padState.value.isPendingCommit) {
-                clearCanvas()
-            } else if (_padState.value.strokes.isNotEmpty()) {
-                runRecognitionNow(allowAutoClear = false)
+            if (coordinator.activeLanguage.value == language && padState.value.strokes.isNotEmpty()) {
+                coordinator.triggerImmediateRecognition(allowAutoClear = false)
             }
         }
     }
 
     fun togglePinSymbol(symbol: String): PinToggleResult {
         val prefs = preferences.value
+        val lang = activeLanguage.value
         val outcome = PinnedSymbolManager.togglePin(
-            current = prefs.pinnedSymbolsFor(),
+            current = prefs.pinnedSymbolsFor(targetLanguage = lang),
             symbol = symbol
         )
         outcome.updatedSymbols?.let { updated ->
             viewModelScope.launch {
-                preferencesRepo.setPinnedSymbols(prefs.language, prefs.fullWidthPunctuation, updated)
+                preferencesRepo.setPinnedSymbols(lang, prefs.fullWidthPunctuation, updated)
             }
         }
         return outcome.result
@@ -213,27 +262,29 @@ class KoboInkPadViewModel(application: Application) : AndroidViewModel(applicati
 
     fun reorderPinnedSymbols(visibleReordered: List<String>) {
         val prefs = preferences.value
+        val lang = activeLanguage.value
         val merged = PinnedSymbolManager.mergeReorderedVisible(
-            existing = prefs.pinnedSymbolsFor(),
+            existing = prefs.pinnedSymbolsFor(targetLanguage = lang),
             visibleReordered = visibleReordered
         ) ?: return
         viewModelScope.launch {
-            preferencesRepo.setPinnedSymbols(prefs.language, prefs.fullWidthPunctuation, merged)
+            preferencesRepo.setPinnedSymbols(lang, prefs.fullWidthPunctuation, merged)
         }
     }
 
     fun resetPinnedSymbolsForCurrentMode() {
         val prefs = preferences.value
+        val lang = activeLanguage.value
         viewModelScope.launch {
-            preferencesRepo.resetPinnedSymbols(prefs.language, prefs.fullWidthPunctuation)
+            preferencesRepo.resetPinnedSymbols(lang, prefs.fullWidthPunctuation)
         }
     }
 
     fun downloadModel(language: InkLanguage) {
         viewModelScope.launch {
             val ok = inkManager.downloadModel(language)
-            if (ok && language == preferences.value.language && _padState.value.strokes.isNotEmpty()) {
-                runRecognitionNow(allowAutoClear = preferences.value.autoSendEnabled)
+            if (ok && language == activeLanguage.value && padState.value.strokes.isNotEmpty()) {
+                coordinator.triggerImmediateRecognition(allowAutoClear = preferences.value.autoSendEnabled)
             }
         }
     }
@@ -244,10 +295,7 @@ class KoboInkPadViewModel(application: Application) : AndroidViewModel(applicati
 
     // Preferences & BLE Diagnostics
     fun setAutoSendEnabled(enabled: Boolean) {
-        if (!enabled) {
-            autoSendCountdownJob?.cancel()
-            _padState.update { it.copy(autoSendProgress = 0f) }
-        }
+        coordinator.onAutoSendEnabledChanged(enabled)
         viewModelScope.launch { preferencesRepo.setAutoSendEnabled(enabled) }
     }
 
@@ -287,124 +335,47 @@ class KoboInkPadViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun sendTestUtf8Packet() {
-        bleServer.sendTestUtf8Packet()
-        triggerFlash(getApplication<Application>().getString(R.string.flash_test_utf8_sent))
+        val result = bleServer.sendTestUtf8Packet()
+        val msg = when (result) {
+            is BleEnqueueResult.Enqueued ->
+                getApplication<Application>().getString(R.string.flash_test_utf8_queued)
+            is BleEnqueueResult.Rejected -> result.message
+        }
+        triggerFlash(msg)
     }
 
     fun sendTestHidKey() {
-        bleServer.sendTestHidKey()
-        triggerFlash(getApplication<Application>().getString(R.string.flash_test_hid_sent))
+        val result = bleServer.sendTestHidKey()
+        val msg = when (result) {
+            is BleEnqueueResult.Enqueued ->
+                getApplication<Application>().getString(R.string.flash_test_hid_queued)
+            is BleEnqueueResult.Rejected -> result.message
+        }
+        triggerFlash(msg)
     }
 
     fun clearBleLogs() {
         bleServer.clearLogs()
     }
 
-    // Internal Pipeline
-    private fun applyTransition(transition: HandwritingTransition) {
-        if (transition.shouldCancelTimers) {
-            cancelTimers()
-        }
-        _padState.value = transition.state
-        transition.textsToSend.forEach { bleServer.sendText(it) }
-        transition.controlKeyToSend?.let { bleServer.sendControlKey(it) }
-        transition.flashText?.let { triggerFlash(it) }
-        if (transition.shouldScheduleRecognition) {
-            scheduleRecognition()
-        }
-    }
-
-    private fun scheduleRecognition() {
-        cancelTimers()
-        _padState.update { it.copy(autoSendProgress = 0f) }
-
-        recognizeDebounceJob = viewModelScope.launch {
-            delay(preferences.value.recognitionDelayMs.toLong())
-            runRecognitionNow(allowAutoClear = preferences.value.autoSendEnabled)
-        }
-    }
-
-    private suspend fun runRecognitionNow(allowAutoClear: Boolean) {
-        val snapshot = _padState.value
-        if (snapshot.strokes.isEmpty()) return
-
-        _padState.update { it.copy(recognitionState = RecognitionResultState.Recognizing) }
-        val prefs = preferences.value
-        val result = inkManager.recognize(
-            language = prefs.language,
-            strokes = snapshot.strokes,
-            canvasWidth = snapshot.canvasWidth,
-            canvasHeight = snapshot.canvasHeight,
-            preContext = snapshot.recognitionPreContext
-        )
-
-        result.fold(
-            onSuccess = { candidates ->
-                _padState.update {
-                    it.copy(
-                        recognitionState = RecognitionResultState.Candidates(candidates),
-                        isPendingCommit = false
-                    )
-                }
-                if (allowAutoClear && candidates.isNotEmpty()) {
-                    startAutoClearCountdown(prefs.autoSendDelayMs)
-                }
-            },
-            onFailure = { err ->
-                val fallback = getApplication<Application>().getString(R.string.error_recognition_failed)
-                _padState.update {
-                    it.copy(
-                        recognitionState = RecognitionResultState.Error(
-                            err.localizedMessage ?: fallback
-                        ),
-                        isPendingCommit = false,
-                        autoSendProgress = 0f
-                    )
-                }
-            }
-        )
-    }
-
-    private fun startAutoClearCountdown(totalDelayMs: Int) {
-        autoSendCountdownJob?.cancel()
-        autoSendCountdownJob = viewModelScope.launch {
-            val steps = 24
-            val stepDelay = (totalDelayMs / steps).coerceAtLeast(16).toLong()
-            for (step in 1..steps) {
-                delay(stepDelay)
-                _padState.update { it.copy(autoSendProgress = step.toFloat() / steps) }
-            }
-            _padState.update { latest ->
-                HandwritingStateReducer.onAutoClearCountdownFinished(
-                    state = latest,
-                    autoSendEnabled = preferences.value.autoSendEnabled
-                )
-            }
-        }
-    }
-
     private fun triggerFlash(text: String) {
         flashClearJob?.cancel()
-        _padState.update { it.copy(lastSentFlashText = text) }
+        coordinator.updateFlashText(text)
         flashClearJob = viewModelScope.launch {
             delay(FLASH_DURATION_MS)
-            _padState.update { it.copy(lastSentFlashText = null) }
+            coordinator.updateFlashText(null)
         }
-    }
-
-    private fun cancelTimers() {
-        recognizeDebounceJob?.cancel()
-        autoSendCountdownJob?.cancel()
     }
 
     override fun onCleared() {
         super.onCleared()
-        cancelTimers()
+        flashClearJob?.cancel()
+        coordinator.cancelAllJobs()
         bleServer.release()
         inkManager.release()
     }
 
     companion object {
-        private const val FLASH_DURATION_MS = 1400L
+        private const val FLASH_DURATION_MS = 1800L
     }
 }

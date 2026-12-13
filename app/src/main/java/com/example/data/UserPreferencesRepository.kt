@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ble.BleConstants
 import com.example.ble.BleServerConfig
@@ -59,6 +60,8 @@ data class AppPreferences(
     val darkPaperMode: Boolean = false,
     val showSentOverlay: Boolean = true,
     val bleConfig: BleServerConfig = BleServerConfig(),
+    val trustedBleDevices: Set<String> = emptySet(),
+    val selectedBleTarget: String? = null,
     val customPinnedSymbols: Map<String, List<String>> = emptyMap()
 ) {
     fun pinnedSymbolsFor(
@@ -88,6 +91,10 @@ class UserPreferencesRepository(private val context: Context) {
         val TX_UUID = stringPreferencesKey("ble_custom_tx_uuid")
         val RX_UUID = stringPreferencesKey("ble_custom_rx_uuid")
         val MIRROR_ASCII_HID = booleanPreferencesKey("ble_mirror_ascii_hid")
+        val VERBOSE_PAYLOAD_LOGGING = booleanPreferencesKey("ble_verbose_payload_logging")
+        val REQUIRE_ENCRYPTED_UTF8 = booleanPreferencesKey("ble_require_encrypted_utf8_link")
+        val TRUSTED_BLE_DEVICES = stringSetPreferencesKey("ble_trusted_devices")
+        val SELECTED_BLE_TARGET = stringPreferencesKey("ble_selected_target")
 
         fun pinnedSymbolsKey(modeKey: String) = stringPreferencesKey("pinned_symbols_$modeKey")
     }
@@ -125,8 +132,12 @@ class UserPreferencesRepository(private val context: Context) {
                 customServiceUuid = prefs[Keys.SERVICE_UUID] ?: BleConstants.DEFAULT_KOBO_SERVICE_UUID,
                 customTxUuid = prefs[Keys.TX_UUID] ?: BleConstants.DEFAULT_KOBO_TX_UUID,
                 customRxUuid = prefs[Keys.RX_UUID] ?: BleConstants.DEFAULT_KOBO_RX_UUID,
-                mirrorAsciiOverHid = prefs[Keys.MIRROR_ASCII_HID] ?: true
+                mirrorAsciiOverHid = prefs[Keys.MIRROR_ASCII_HID] ?: true,
+                verbosePayloadLogging = prefs[Keys.VERBOSE_PAYLOAD_LOGGING] ?: false,
+                requireEncryptedUtf8Link = prefs[Keys.REQUIRE_ENCRYPTED_UTF8] ?: false
             ),
+            trustedBleDevices = prefs[Keys.TRUSTED_BLE_DEVICES] ?: emptySet(),
+            selectedBleTarget = prefs[Keys.SELECTED_BLE_TARGET],
             customPinnedSymbols = pinnedMap
         )
     }
@@ -186,6 +197,21 @@ class UserPreferencesRepository(private val context: Context) {
         context.koboInkPadDataStore.edit { it[Keys.SHOW_SENT_OVERLAY] = enabled }
     }
 
+    suspend fun setVerbosePayloadLogging(enabled: Boolean) {
+        context.koboInkPadDataStore.edit { it[Keys.VERBOSE_PAYLOAD_LOGGING] = enabled }
+    }
+
+    suspend fun updateTrustedDevices(trustedAddresses: Set<String>, selectedTarget: String?) {
+        context.koboInkPadDataStore.edit {
+            it[Keys.TRUSTED_BLE_DEVICES] = trustedAddresses
+            if (selectedTarget != null) {
+                it[Keys.SELECTED_BLE_TARGET] = selectedTarget
+            } else {
+                it.remove(Keys.SELECTED_BLE_TARGET)
+            }
+        }
+    }
+
     suspend fun updateBleConfig(config: BleServerConfig) {
         context.koboInkPadDataStore.edit {
             it[Keys.DEVICE_NAME] = config.deviceName.trim().ifEmpty { BleConstants.DEFAULT_DEVICE_NAME }
@@ -193,6 +219,8 @@ class UserPreferencesRepository(private val context: Context) {
             it[Keys.TX_UUID] = config.customTxUuid.trim()
             it[Keys.RX_UUID] = config.customRxUuid.trim()
             it[Keys.MIRROR_ASCII_HID] = config.mirrorAsciiOverHid
+            it[Keys.VERBOSE_PAYLOAD_LOGGING] = config.verbosePayloadLogging
+            it[Keys.REQUIRE_ENCRYPTED_UTF8] = config.requireEncryptedUtf8Link
         }
     }
 }

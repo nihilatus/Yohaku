@@ -11,22 +11,24 @@ import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizerOption
 import com.google.mlkit.vision.digitalink.recognition.Ink
 import com.google.mlkit.vision.digitalink.recognition.RecognitionContext
 import com.google.mlkit.vision.digitalink.recognition.WritingArea
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /**
  * Manages offline Google ML Kit Digital Ink Recognition models and inference for
  * Traditional Chinese (zh-Hant), English (en-US), and Japanese (ja).
  */
-class DigitalInkManager {
+class DigitalInkManager : InkRecognitionEngine {
 
     private val remoteModelManager: RemoteModelManager by lazy {
         RemoteModelManager.getInstance()
@@ -38,7 +40,7 @@ class DigitalInkManager {
     private val _modelStates = MutableStateFlow<Map<InkLanguage, ModelDownloadState>>(
         InkLanguage.entries.associateWith { ModelDownloadState.Checking }
     )
-    val modelStates: StateFlow<Map<InkLanguage, ModelDownloadState>> = _modelStates.asStateFlow()
+    override val modelStates: StateFlow<Map<InkLanguage, ModelDownloadState>> = _modelStates.asStateFlow()
 
     private fun getOrCreateModel(language: InkLanguage): DigitalInkRecognitionModel {
         return models.getOrPut(language) {
@@ -57,13 +59,13 @@ class DigitalInkManager {
         }
     }
 
-    suspend fun checkAllModels() {
+    override suspend fun checkAllModels() {
         InkLanguage.entries.forEach { lang ->
             checkModel(lang)
         }
     }
 
-    suspend fun checkModel(language: InkLanguage): ModelDownloadState = withContext(Dispatchers.IO) {
+    override suspend fun checkModel(language: InkLanguage): ModelDownloadState = withContext(Dispatchers.IO) {
         updateModelState(language, ModelDownloadState.Checking)
         try {
             val model = getOrCreateModel(language)
@@ -71,6 +73,8 @@ class DigitalInkManager {
             val next = if (downloaded) ModelDownloadState.Ready else ModelDownloadState.NotDownloaded
             updateModelState(language, next)
             next
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             val err = ModelDownloadState.Error("無法檢查模型狀態：${e.localizedMessage ?: "未知錯誤"}")
             updateModelState(language, err)
@@ -78,7 +82,7 @@ class DigitalInkManager {
         }
     }
 
-    suspend fun downloadModel(language: InkLanguage): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun downloadModel(language: InkLanguage): Boolean = withContext(Dispatchers.IO) {
         updateModelState(language, ModelDownloadState.Downloading)
         try {
             val model = getOrCreateModel(language)
@@ -92,6 +96,8 @@ class DigitalInkManager {
                 updateModelState(language, ModelDownloadState.Error("模型下載後驗證未完成，請重試"))
                 false
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             updateModelState(
                 language,
@@ -101,13 +107,15 @@ class DigitalInkManager {
         }
     }
 
-    suspend fun deleteModel(language: InkLanguage): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun deleteModel(language: InkLanguage): Boolean = withContext(Dispatchers.IO) {
         try {
             recognizers.remove(language)?.close()
             val model = getOrCreateModel(language)
             remoteModelManager.deleteDownloadedModel(model).awaitResult()
             updateModelState(language, ModelDownloadState.NotDownloaded)
             true
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             updateModelState(
                 language,
@@ -117,18 +125,20 @@ class DigitalInkManager {
         }
     }
 
-    suspend fun recognize(
+    override suspend fun recognize(
         language: InkLanguage,
         strokes: List<InkStroke>,
         canvasWidth: Float,
         canvasHeight: Float,
-        preContext: String = ""
+        preContext: String
     ): Result<List<String>> = withContext(Dispatchers.Default) {
         if (strokes.isEmpty()) return@withContext Result.success(emptyList())
+        ensureActive()
 
         val currentState = _modelStates.value[language]
         if (currentState !is ModelDownloadState.Ready) {
             val checked = checkModel(language)
+            ensureActive()
             if (checked !is ModelDownloadState.Ready) {
                 return@withContext Result.failure(
                     IllegalStateException("${language.fullLabel} 離線模型尚未下載")
@@ -159,18 +169,21 @@ class DigitalInkManager {
             } else {
                 recognizer.recognize(ink).awaitResult()
             }
+            ensureActive()
             val candidates = result.candidates
                 .map { it.text.trim() }
                 .filter { it.isNotEmpty() }
                 .distinct()
                 .take(30)
             Result.success(candidates)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    fun release() {
+    override fun release() {
         recognizers.values.forEach { recognizer ->
             try {
                 recognizer.close()

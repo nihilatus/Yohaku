@@ -12,13 +12,18 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,8 +38,14 @@ import kotlinx.coroutines.flow.update
  * Dual-mode BLE Peripheral (GATT Server) coordinator designed for Linux / Kobo e-readers
  * running `Momoji`.
  *
- * Delegates GATT service construction to [BleGattServiceFactory], BLE advertising to
- * [BleAdvertiserController], and serialized notification delivery to [BleNotificationDispatcher].
+ * Reliability & security invariants:
+ * - Never mutates the global Android `BluetoothAdapter.name`.
+ * - Routes handwriting text and control keys strictly to a single trusted & selected target device.
+ * - Uses [BleNotificationDispatcher] so queue rejections, stack errors, callback timeouts,
+ *   and late callbacks cannot silently drop text or corrupt subsequent notifications.
+ * - Guards all GATT callbacks with a monotonically increasing server generation to prevent
+ *   duplicate service registration or stale disconnect/connect pollution across restarts.
+ * - Redacts plaintext and raw HEX payloads from logs by default unless verbose diagnostics are enabled.
  */
 class KoboBleGattServer(
     private val context: Context
@@ -52,10 +63,24 @@ class KoboBleGattServer(
     val logs: StateFlow<List<BleLogEntry>> = _logs.asStateFlow()
 
     private val logIdGen = AtomicLong(1L)
+    private val serverGeneration = AtomicLong(0L)
+    private val receiversRegistered = AtomicBoolean(false)
 
+    @Volatile
     private var gattServer: BluetoothGattServer? = null
     private var pendingAdvertiser: BluetoothLeAdvertiser? = null
+
+    @Volatile
     private var currentConfig: BleServerConfig = BleServerConfig()
+
+    @Volatile
+    private var desiredRunning: Boolean = false
+
+    @Volatile
+    private var resumeAdvertisingOnForeground: Boolean = false
+
+    @Volatile
+    private var lastReportedBatteryPercent: Int? = null
 
     // Active characteristic references
     private var hidReportChar: BluetoothGattCharacteristic? = null
@@ -68,9 +93,6 @@ class KoboBleGattServer(
     @Volatile
     private var protocolMode: ByteArray = BleConstants.PROTOCOL_MODE_REPORT.copyOf()
 
-    @Volatile
-    private var lastUtf8Payload: ByteArray = ByteArray(0)
-
     // Sequential addService queue (Android drops overlapping addService calls)
     private val pendingServices = ArrayDeque<Pair<String, BluetoothGattService>>()
     private val serviceQueueLock = Any()
@@ -78,6 +100,9 @@ class KoboBleGattServer(
     // Connected devices & CCCD subscription states keyed by device MAC address
     private val connectedDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val clientStates = ConcurrentHashMap<String, ConnectedBleClient>()
+    private val trustedAddressesLock = Any()
+    private var trustedDeviceAddresses: Set<String> = emptySet()
+    private var selectedTargetAddress: String? = null
 
     private val advertiserController = BleAdvertiserController(
         onStateChanged = { nextAdvState ->
@@ -86,11 +111,64 @@ class KoboBleGattServer(
         onLog = { dir, src, summary -> appendLog(dir, src, summary) }
     )
 
+    private val bleTransport = object : BleNotificationTransport {
+        override fun isReady(): Boolean = gattServer != null
+
+        override fun hasPermissions(): Boolean = hasBlePermissions()
+
+        override fun isDeviceConnected(deviceAddress: String): Boolean =
+            connectedDevices.containsKey(deviceAddress) && clientStates.containsKey(deviceAddress)
+
+        override fun maxPayloadBytes(deviceAddress: String): Int =
+            clientStates[deviceAddress]?.maxPayloadBytes ?: (BleConstants.DEFAULT_BLE_MTU - BleConstants.ATT_HEADER_OVERHEAD)
+
+        @SuppressLint("MissingPermission")
+        @Suppress("DEPRECATION")
+        override fun sendNotification(
+            deviceAddress: String,
+            characteristicUuid: UUID,
+            payload: ByteArray,
+            confirm: Boolean
+        ): BleStackSubmitResult {
+            val server = gattServer ?: return BleStackSubmitResult.Failed("GATT Server 已關閉")
+            val device = connectedDevices[deviceAddress]
+                ?: return BleStackSubmitResult.Failed("目標裝置已斷線")
+            val characteristic = resolveCharacteristicByUuid(characteristicUuid)
+                ?: return BleStackSubmitResult.Failed("找不到 Characteristic ($characteristicUuid)")
+
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val code = server.notifyCharacteristicChanged(device, characteristic, confirm, payload)
+                    if (code == BluetoothStatusCodes.SUCCESS) {
+                        BleStackSubmitResult.Submitted
+                    } else {
+                        BleStackSubmitResult.Failed("BluetoothStatusCode=$code")
+                    }
+                } else {
+                    characteristic.value = payload
+                    val ok = server.notifyCharacteristicChanged(device, characteristic, confirm)
+                    if (ok) {
+                        BleStackSubmitResult.Submitted
+                    } else {
+                        BleStackSubmitResult.Failed("notifyCharacteristicChanged=false")
+                    }
+                }
+            } catch (se: SecurityException) {
+                BleStackSubmitResult.PermissionDenied(se.message ?: "Missing BLUETOOTH_CONNECT")
+            } catch (e: Exception) {
+                BleStackSubmitResult.Failed(e.javaClass.simpleName)
+            }
+        }
+    }
+
     private val notificationDispatcher = BleNotificationDispatcher(
         scope = scope,
-        gattServerProvider = { gattServer },
-        hasPermissionsProvider = ::hasBlePermissions,
-        onPacketSent = { bytes ->
+        transport = bleTransport,
+        verboseLoggingProvider = { currentConfig.verbosePayloadLogging },
+        onStateChanged = { nextState ->
+            _state.update { it.copy(dispatcherState = nextState) }
+        },
+        onPacketTransmitted = { bytes ->
             _state.update {
                 it.copy(
                     totalPacketsSent = it.totalPacketsSent + 1,
@@ -98,11 +176,42 @@ class KoboBleGattServer(
                 )
             }
         },
+        onPacketFailed = {
+            _state.update { it.copy(totalPacketsFailed = it.totalPacketsFailed + 1) }
+        },
+        onTransactionUpdated = ::handleTransactionUpdated,
+        onDesynchronized = ::handleLinkDesynchronized,
         onLog = ::appendLog
     )
 
+    private val systemEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            when (intent?.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    handleBluetoothAdapterStateChanged(btState)
+                }
+
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    val device = extractBluetoothDevice(intent) ?: return
+                    val newBond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+                    handleBondStateChanged(device, newBond)
+                }
+
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    val percent = AndroidBatteryMonitor.extractPercentFromIntent(intent)
+                    if (percent != null) {
+                        handleBatteryLevelChanged(percent)
+                    }
+                }
+            }
+        }
+    }
+
     init {
+        registerSystemReceivers()
         refreshHardwareState()
+        updateBatterySnapshot()
     }
 
     fun requiredPermissions(): Array<String> {
@@ -122,6 +231,7 @@ class KoboBleGattServer(
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun refreshHardwareState() {
         val adapter = bluetoothAdapter
         val supported = adapter != null &&
@@ -129,25 +239,102 @@ class KoboBleGattServer(
         val enabled = adapter?.isEnabled == true
         val advSupported = supported && (!enabled || adapter?.bluetoothLeAdvertiser != null)
         val perms = hasBlePermissions()
+        val systemName = if (perms && enabled) {
+            try {
+                adapter?.name?.takeIf { it.isNotBlank() }
+            } catch (_: SecurityException) {
+                null
+            }
+        } else {
+            null
+        }
+
+        if (!enabled && gattServer != null) {
+            stopInternal(silent = true, clearDesiredRunning = false)
+        }
 
         _state.update {
             it.copy(
                 bluetoothSupported = supported,
                 bluetoothEnabled = enabled,
                 advertisingSupported = advSupported,
-                hasPermissions = perms
+                hasPermissions = perms,
+                systemBluetoothName = systemName
             )
         }
+    }
+
+    fun updateLiveConfig(config: BleServerConfig) {
+        currentConfig = config
+        _state.update { it.copy(activeConfig = config) }
+    }
+
+    fun syncTrustPreferences(trustedAddresses: Set<String>, selectedTarget: String?) {
+        synchronized(trustedAddressesLock) {
+            trustedDeviceAddresses = trustedAddresses
+            selectedTargetAddress = selectedTarget
+        }
+        syncConnectedClientsState()
+    }
+
+    fun setDeviceTrusted(address: String, trusted: Boolean): Set<String> {
+        val updated: Set<String>
+        synchronized(trustedAddressesLock) {
+            updated = if (trusted) {
+                trustedDeviceAddresses + address
+            } else {
+                trustedDeviceAddresses - address
+            }
+            trustedDeviceAddresses = updated
+            if (!trusted && selectedTargetAddress == address) {
+                selectedTargetAddress = null
+            } else if (trusted && selectedTargetAddress == null) {
+                selectedTargetAddress = address
+            }
+        }
+        syncConnectedClientsState()
+        val masked = BlePrivacyUtils.maskMacAddress(address)
+        appendLog(
+            BleLogDirection.SYS,
+            "TRUST",
+            if (trusted) "已授權信任裝置：$masked" else "已撤銷裝置授權：$masked"
+        )
+        return updated
+    }
+
+    fun selectTargetDevice(address: String): Boolean {
+        val accepted: Boolean
+        synchronized(trustedAddressesLock) {
+            if (address in trustedDeviceAddresses) {
+                selectedTargetAddress = address
+                accepted = true
+            } else {
+                accepted = false
+            }
+        }
+        if (accepted) {
+            syncConnectedClientsState()
+            appendLog(
+                BleLogDirection.SYS,
+                "TARGET",
+                "已切換文字輸出目標為 ${BlePrivacyUtils.maskMacAddress(address)}"
+            )
+        }
+        return accepted
     }
 
     @SuppressLint("MissingPermission")
     fun start(config: BleServerConfig) {
         currentConfig = config
+        desiredRunning = true
+        resumeAdvertisingOnForeground = false
         refreshHardwareState()
+        updateBatterySnapshot()
 
         val leAdvertiser = validatePreconditions() ?: return
-        stopInternal(silent = true)
+        stopInternal(silent = true, clearDesiredRunning = false)
 
+        val generation = serverGeneration.incrementAndGet()
         customServiceUuid = BleConstants.parseUuidOrDefault(
             config.customServiceUuid,
             BleConstants.DEFAULT_KOBO_SERVICE_UUID
@@ -161,29 +348,30 @@ class KoboBleGattServer(
             BleConstants.DEFAULT_KOBO_RX_UUID
         )
 
-        val targetName = applyBluetoothDeviceName(config.deviceName)
         _state.update {
             it.copy(
                 advertisingState = AdvertisingState.Starting,
                 servicesRegistered = emptyList(),
-                activeConfig = config.copy(deviceName = targetName)
+                activeConfig = config,
+                lastTransmissionError = null
             )
         }
 
-        val server = openServerOrReportError() ?: return
+        val server = openServerOrReportError(generation) ?: return
         gattServer = server
         pendingAdvertiser = leAdvertiser
 
         appendLog(
             BleLogDirection.SYS,
             "GATT",
-            "正在註冊 4 個 GATT Services（0x180A / 0x180F / 0x1812 / Custom UTF-8）"
+            "正在註冊 4 個 GATT Services（不變更系統藍牙名稱，使用系統名稱「${_state.value.displayDeviceName}」）"
         )
 
         val built = BleGattServiceFactory.buildAll(
             customServiceUuid = customServiceUuid,
             customTxUuid = customTxUuid,
-            customRxUuid = customRxUuid
+            customRxUuid = customRxUuid,
+            requireEncryptedUtf8Link = config.requireEncryptedUtf8Link
         )
         hidReportChar = built.hidReportChar
         batteryLevelChar = built.batteryLevelChar
@@ -193,146 +381,233 @@ class KoboBleGattServer(
             pendingServices.clear()
             built.orderedServices.forEach { pendingServices.addLast(it) }
         }
-        enqueueNextServiceLocked()
+        enqueueNextServiceLocked(generation)
     }
 
     fun restart(config: BleServerConfig) {
         appendLog(BleLogDirection.SYS, "GATT", "套用新設定並重啟 GATT Server")
-        stopInternal(silent = true)
+        stopInternal(silent = true, clearDesiredRunning = false)
         start(config)
     }
 
     fun stop() {
-        stopInternal(silent = false)
+        stopInternal(silent = false, clearDesiredRunning = true)
     }
 
     /**
-     * Sends recognized UTF-8 text to all subscribed `Momoji` clients.
-     * Also mirrors printable ASCII characters over HID Keyboard Report if enabled & subscribed.
+     * Foreground-oriented lifecycle hook: pauses idle advertising when backgrounded with no
+     * connected clients so Android doze/background restrictions cannot leave stale advertising state.
      */
-    fun sendText(text: String): Boolean {
-        if (text.isEmpty()) return false
-        lastUtf8Payload = text.toByteArray(Charsets.UTF_8)
+    fun onAppBackgrounded() {
+        val hasClients = connectedDevices.isNotEmpty()
+        val isAdv = _state.value.advertisingState is AdvertisingState.Advertising ||
+            _state.value.advertisingState is AdvertisingState.Starting
+        if (!hasClients && isAdv) {
+            resumeAdvertisingOnForeground = true
+            advertiserController.stop(hasPermissions = hasBlePermissions())
+            _state.update { it.copy(advertisingState = AdvertisingState.Idle) }
+            appendLog(BleLogDirection.SYS, "LIFE", "App 切換背景且無連線裝置，暫停 BLE 廣播")
+        }
+    }
 
-        val clients = clientStates.values.toList()
-        if (clients.isEmpty()) {
+    fun onAppForegrounded() {
+        refreshHardwareState()
+        updateBatterySnapshot()
+        if (!hasBlePermissions() || !_state.value.bluetoothEnabled) return
+
+        val needsResume = (resumeAdvertisingOnForeground || desiredRunning) &&
+            _state.value.advertisingState !is AdvertisingState.Advertising &&
+            _state.value.advertisingState !is AdvertisingState.Starting
+        if (needsResume) {
+            resumeAdvertisingOnForeground = false
+            if (gattServer == null) {
+                appendLog(BleLogDirection.SYS, "LIFE", "App 恢復前景，重新啟動 GATT Server")
+                start(currentConfig)
+            } else {
+                val leAdv = bluetoothAdapter?.bluetoothLeAdvertiser
+                if (leAdv != null) {
+                    appendLog(BleLogDirection.SYS, "LIFE", "App 恢復前景，恢復 BLE 廣播")
+                    advertiserController.start(leAdv, customServiceUuid, includeCustomUuid = true)
+                }
+            }
+        }
+    }
+
+    /**
+     * Explicit recovery action when a link becomes desynchronized (e.g. after notification timeout).
+     */
+    @SuppressLint("MissingPermission")
+    fun recoverDesynchronizedLink(deviceAddress: String? = null) {
+        val targetAddr = deviceAddress
+            ?: (_state.value.dispatcherState as? BleDispatcherState.Desynchronized)?.deviceAddress
+            ?: _state.value.activeTargetClient?.address
+        if (targetAddr != null) {
+            notificationDispatcher.markRecovering(targetAddr, "手動重置 BLE 傳輸連線")
+            val device = connectedDevices[targetAddr]
+            if (device != null && hasBlePermissions()) {
+                try {
+                    gattServer?.cancelConnection(device)
+                } catch (_: Exception) {
+                }
+            }
+            notificationDispatcher.clearDesynchronized(targetAddr)
             appendLog(
                 BleLogDirection.SYS,
-                "TX-LOCAL",
-                "目前無連線閱讀器（本機模擬輸出：「$text」）",
-                HidProtocolUtils.bytesToHex(lastUtf8Payload)
+                "RECOVER",
+                "已觸發 ${BlePrivacyUtils.maskMacAddress(targetAddr)} 連線恢復"
             )
-            return false
+        } else {
+            restart(currentConfig)
+        }
+    }
+
+    /**
+     * Enqueues recognized UTF-8 text strictly to the single authorized target device.
+     * Returns [BleEnqueueResult] explicitly distinguishing queued vs rejected outcomes.
+     */
+    fun sendText(text: String): BleEnqueueResult {
+        if (text.isEmpty()) {
+            return BleEnqueueResult.Rejected(BleRejectReason.EMPTY_PAYLOAD, "傳送內容為空")
         }
 
-        var dispatched = false
+        val target = resolveAuthorizedTargetOrLog(
+            byteCount = text.toByteArray(Charsets.UTF_8).size,
+            previewText = text
+        ) ?: return buildTargetRejectionResult()
+
         val txChar = customTxChar
         val hidChar = hidReportChar
 
-        clients.forEach { client ->
-            val device = connectedDevices[client.address] ?: return@forEach
+        if (target.utf8Subscribed && txChar != null) {
+            val useV1 = target.protocolVersion == BleProtocolVersion.V1_FRAMED_ACK
+            val msgId = if (useV1) notificationDispatcher.nextMessageId() else null
+            return notificationDispatcher.enqueue(
+                deviceAddress = target.address,
+                characteristicUuid = txChar.uuid,
+                confirm = false,
+                channelLabel = if (useV1) "UTF8-v1" else "UTF8",
+                payloadSource = BlePayloadSource.Utf8Text(
+                    text = text,
+                    protocolVersion = target.protocolVersion,
+                    messageId = msgId
+                )
+            )
+        }
 
-            if (client.utf8Subscribed && txChar != null) {
-                val chunks = HidProtocolUtils.chunkUtf8ByCodePoints(text, client.maxPayloadBytes)
-                chunks.forEachIndexed { idx, chunk ->
-                    val chunkPreview = String(chunk, Charsets.UTF_8)
-                    val tag = if (chunks.size > 1) "UTF8 ${idx + 1}/${chunks.size}" else "UTF8"
-                    notificationDispatcher.enqueue(
-                        BleNotificationJob(
-                            device = device,
-                            characteristic = txChar,
-                            payload = chunk,
-                            confirm = false,
-                            sourceLabel = tag,
-                            previewText = "傳送「$chunkPreview」(${chunk.size}B)"
-                        )
-                    )
-                }
-                dispatched = true
-            } else if (client.hidSubscribed && hidChar != null && currentConfig.mirrorAsciiOverHid) {
+        if (target.hidSubscribed && hidChar != null && currentConfig.mirrorAsciiOverHid) {
+            val hidFrames = buildList {
                 text.forEach { ch ->
                     val mapped = HidProtocolUtils.asciiToHidKey(ch)
                     if (mapped != null) {
                         val (mod, keyCode) = mapped
-                        notificationDispatcher.enqueueHidKeyPressAndRelease(
-                            device = device,
-                            hidChar = hidChar,
-                            modifier = mod,
-                            keyCode = keyCode,
-                            label = "ASCII '$ch'"
+                        add(
+                            BleRawFrame(
+                                payload = HidProtocolUtils.buildKeyboardReport(mod, keyCode),
+                                sourceLabel = "HID-DOWN",
+                                metadataDescription = "HID ASCII 按下 (8B)",
+                                verboseDescription = "ASCII '$ch' (key=0x%02X)".format(keyCode)
+                            )
                         )
-                        dispatched = true
+                        add(
+                            BleRawFrame(
+                                payload = BleConstants.EMPTY_KEYBOARD_REPORT.copyOf(),
+                                sourceLabel = "HID-UP",
+                                metadataDescription = "HID ASCII 釋放 (8B)",
+                                verboseDescription = "ASCII '$ch' 釋放"
+                            )
+                        )
                     }
                 }
             }
+            if (hidFrames.isNotEmpty()) {
+                return notificationDispatcher.enqueue(
+                    deviceAddress = target.address,
+                    characteristicUuid = hidChar.uuid,
+                    confirm = false,
+                    channelLabel = "HID-ASCII",
+                    payloadSource = BlePayloadSource.RawFrames(hidFrames)
+                )
+            }
         }
 
-        if (!dispatched) {
-            appendLog(
-                BleLogDirection.ERR,
-                "TX",
-                "已連線但遠端尚未訂閱 UTF-8 或 HID Notify（CCCD 0x2902 未啟用）"
-            )
-        }
-        return dispatched
+        val msg = "已授權目標 ${target.maskedAddress} 尚未訂閱 UTF-8 或 HID Notify（CCCD 0x2902 未啟用）"
+        appendLog(BleLogDirection.ERR, "TX", msg)
+        _state.update { it.copy(lastTransmissionError = msg) }
+        return BleEnqueueResult.Rejected(BleRejectReason.CLIENT_NOT_SUBSCRIBED, msg)
     }
 
     /**
-     * Sends editing/navigation control keys (Backspace, Enter, Space, Arrows) over HID Report
-     * (0x2A4D) and Custom UTF-8 TX for subscribed clients.
+     * Enqueues editing/navigation control keys strictly to the single authorized target device.
      */
-    fun sendControlKey(key: ControlKey): Boolean {
-        val clients = clientStates.values.toList()
-        if (clients.isEmpty()) {
-            val report = HidProtocolUtils.buildKeyboardReport(keyCode = key.hidUsageId)
-            appendLog(
-                BleLogDirection.SYS,
-                "CTRL-LOCAL",
-                "無連線裝置（模擬按鍵：${key.label} / HID 0x%02X）".format(key.hidUsageId),
-                HidProtocolUtils.bytesToHex(report)
-            )
-            return false
-        }
+    fun sendControlKey(key: ControlKey): BleEnqueueResult {
+        val target = resolveAuthorizedTargetOrLog(
+            byteCount = 8,
+            previewText = key.label
+        ) ?: return buildTargetRejectionResult()
 
-        var dispatched = false
         val hidChar = hidReportChar
         val txChar = customTxChar
+        var lastResult: BleEnqueueResult? = null
 
-        clients.forEach { client ->
-            val device = connectedDevices[client.address] ?: return@forEach
-            if (client.hidSubscribed && hidChar != null) {
-                notificationDispatcher.enqueueHidKeyPressAndRelease(
-                    device = device,
-                    hidChar = hidChar,
-                    modifier = 0x00,
-                    keyCode = key.hidUsageId,
-                    label = key.label
+        if (target.hidSubscribed && hidChar != null) {
+            val frames = listOf(
+                BleRawFrame(
+                    payload = HidProtocolUtils.buildKeyboardReport(0x00, key.hidUsageId),
+                    sourceLabel = "HID-DOWN",
+                    metadataDescription = "HID 控制鍵「${key.label}」按下 (8B)",
+                    verboseDescription = "${key.label} (key=0x%02X)".format(key.hidUsageId)
+                ),
+                BleRawFrame(
+                    payload = BleConstants.EMPTY_KEYBOARD_REPORT.copyOf(),
+                    sourceLabel = "HID-UP",
+                    metadataDescription = "HID 控制鍵「${key.label}」釋放 (8B)",
+                    verboseDescription = "${key.label} 釋放"
                 )
-                dispatched = true
-            }
-            if (client.utf8Subscribed && txChar != null) {
-                notificationDispatcher.enqueue(
-                    BleNotificationJob(
-                        device = device,
-                        characteristic = txChar,
-                        payload = key.utf8Sequence.toByteArray(Charsets.UTF_8),
-                        confirm = false,
-                        sourceLabel = "UTF8-CTRL",
-                        previewText = "控制鍵「${key.label}」"
-                    )
+            )
+            lastResult = notificationDispatcher.enqueue(
+                deviceAddress = target.address,
+                characteristicUuid = hidChar.uuid,
+                confirm = false,
+                channelLabel = "HID-CTRL",
+                payloadSource = BlePayloadSource.RawFrames(frames)
+            )
+        }
+
+        if (target.utf8Subscribed && txChar != null) {
+            val utf8Res = notificationDispatcher.enqueue(
+                deviceAddress = target.address,
+                characteristicUuid = txChar.uuid,
+                confirm = false,
+                channelLabel = "UTF8-CTRL",
+                payloadSource = BlePayloadSource.Utf8Text(
+                    text = key.utf8Sequence,
+                    protocolVersion = target.protocolVersion,
+                    messageId = if (target.protocolVersion == BleProtocolVersion.V1_FRAMED_ACK) {
+                        notificationDispatcher.nextMessageId()
+                    } else {
+                        null
+                    }
                 )
-                dispatched = true
+            )
+            if (lastResult == null || utf8Res is BleEnqueueResult.Rejected) {
+                lastResult = utf8Res
             }
         }
-        return dispatched
+
+        return lastResult ?: run {
+            val msg = "目標裝置 ${target.maskedAddress} 尚未訂閱 HID 或 UTF-8 Notify"
+            appendLog(BleLogDirection.ERR, "CTRL", msg)
+            _state.update { it.copy(lastTransmissionError = msg) }
+            BleEnqueueResult.Rejected(BleRejectReason.CLIENT_NOT_SUBSCRIBED, msg)
+        }
     }
 
-    fun sendTestUtf8Packet() {
-        sendText("測試 Momoji 繁體中文連線！")
+    fun sendTestUtf8Packet(): BleEnqueueResult {
+        return sendText("測試 Momoji 繁體中文連線！")
     }
 
-    fun sendTestHidKey() {
-        sendControlKey(ControlKey.ENTER)
+    fun sendTestHidKey(): BleEnqueueResult {
+        return sendControlKey(ControlKey.ENTER)
     }
 
     fun clearLogs() {
@@ -340,9 +615,107 @@ class KoboBleGattServer(
     }
 
     fun release() {
-        stopInternal(silent = true)
+        unregisterSystemReceivers()
+        stopInternal(silent = true, clearDesiredRunning = true)
         notificationDispatcher.close()
         scope.cancel()
+    }
+
+    private fun resolveAuthorizedTargetOrLog(byteCount: Int, previewText: String): ConnectedBleClient? {
+        val clients = clientStates.values.sortedBy { it.connectedAtMs }
+        val (trusted, selected) = synchronized(trustedAddressesLock) {
+            trustedDeviceAddresses to selectedTargetAddress
+        }
+        return when (val res = BleClientAuthorizationPolicy.resolveTarget(clients, trusted, selected)) {
+            is TargetResolution.AuthorizedTarget -> res.client
+            TargetResolution.NoConnectedClient -> {
+                val (summary, hex) = BlePrivacyUtils.formatPayloadLog(
+                    metadataSummary = "目前無連線閱讀器，未傳送 ($byteCount bytes)",
+                    verboseSummary = "目前無連線閱讀器（未傳送：「$previewText」，$byteCount bytes）",
+                    rawBytes = previewText.toByteArray(Charsets.UTF_8),
+                    verbosePayloadLogging = currentConfig.verbosePayloadLogging
+                )
+                appendLog(BleLogDirection.SYS, "TX-LOCAL", summary, hex)
+                null
+            }
+
+            is TargetResolution.UnauthorizedClientsOnly -> {
+                val msg = "已連線 ${res.connectedCount} 個未授權裝置，已拒絕傳送文字以保護隱私（請至 GATT 日誌授權目標裝置）"
+                appendLog(BleLogDirection.ERR, "AUTH", msg)
+                _state.update { it.copy(lastTransmissionError = msg) }
+                null
+            }
+        }
+    }
+
+    private fun buildTargetRejectionResult(): BleEnqueueResult.Rejected {
+        return if (clientStates.isEmpty()) {
+            BleEnqueueResult.Rejected(BleRejectReason.NO_CONNECTED_CLIENT, "目前無連線裝置")
+        } else {
+            BleEnqueueResult.Rejected(
+                BleRejectReason.CLIENT_NOT_AUTHORIZED,
+                "已連線裝置尚未授權，請先至 GATT 日誌將目標閱讀器設為受信任裝置"
+            )
+        }
+    }
+
+    private fun handleTransactionUpdated(record: BleTransmissionRecord) {
+        _state.update { current ->
+            val updatedRecent = (listOf(record) + current.recentDeliveries.filterNot { it.id == record.id })
+                .take(MAX_RECENT_DELIVERIES)
+            when (record.status) {
+                BleDeliveryStatus.QUEUED -> current.copy(
+                    totalTransactionsQueued = current.totalTransactionsQueued + 1,
+                    recentDeliveries = updatedRecent
+                )
+
+                BleDeliveryStatus.TRANSMITTING -> current.copy(
+                    recentDeliveries = updatedRecent
+                )
+
+                BleDeliveryStatus.TRANSMITTED -> current.copy(
+                    totalTransactionsTransmitted = current.totalTransactionsTransmitted + 1,
+                    lastTransmissionError = null,
+                    recentDeliveries = updatedRecent
+                )
+
+                BleDeliveryStatus.ACKNOWLEDGED -> current.copy(
+                    totalTransactionsAcknowledged = current.totalTransactionsAcknowledged + 1,
+                    lastTransmissionError = null,
+                    recentDeliveries = updatedRecent
+                )
+
+                BleDeliveryStatus.FAILED -> current.copy(
+                    totalTransactionsFailed = current.totalTransactionsFailed + 1,
+                    lastTransmissionError = record.errorReason ?: "BLE 傳輸失敗",
+                    recentDeliveries = updatedRecent
+                )
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleLinkDesynchronized(deviceAddress: String, reason: String) {
+        _state.update { it.copy(lastTransmissionError = reason) }
+        val device = connectedDevices[deviceAddress]
+        if (device != null && hasBlePermissions()) {
+            appendLog(
+                BleLogDirection.SYS,
+                "RECOVER",
+                "因 callback 不同步，主動中斷 ${BlePrivacyUtils.maskMacAddress(deviceAddress)} 以待清潔重連"
+            )
+            try {
+                gattServer?.cancelConnection(device)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun resolveCharacteristicByUuid(uuid: UUID): BluetoothGattCharacteristic? = when (uuid) {
+        BleConstants.CHAR_HID_REPORT -> hidReportChar
+        BleConstants.CHAR_BATTERY_LEVEL -> batteryLevelChar
+        customTxUuid -> customTxChar
+        else -> null
     }
 
     private fun validatePreconditions(): BluetoothLeAdvertiser? {
@@ -380,24 +753,10 @@ class KoboBleGattServer(
     }
 
     @SuppressLint("MissingPermission")
-    private fun applyBluetoothDeviceName(requestedName: String): String {
-        val targetName = requestedName.trim().ifEmpty { BleConstants.DEFAULT_DEVICE_NAME }
-        val adapter = bluetoothAdapter ?: return targetName
-        try {
-            if (adapter.name != targetName) {
-                adapter.name = targetName
-            }
-        } catch (_: SecurityException) {
-            appendLog(BleLogDirection.SYS, "SYS", "系統限制修改藍牙名稱，沿用裝置名稱")
-        }
-        return targetName
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun openServerOrReportError(): BluetoothGattServer? {
+    private fun openServerOrReportError(generation: Long): BluetoothGattServer? {
         val manager = bluetoothManager ?: return null
         val server = try {
-            manager.openGattServer(context, gattServerCallback)
+            manager.openGattServer(context, createGattServerCallback(generation))
         } catch (se: SecurityException) {
             reportStartupError("GATT", "無法開啟 GATT Server：${se.message}")
             return null
@@ -409,9 +768,16 @@ class KoboBleGattServer(
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopInternal(silent: Boolean) {
+    private fun stopInternal(silent: Boolean, clearDesiredRunning: Boolean) {
+        if (clearDesiredRunning) {
+            desiredRunning = false
+            resumeAdvertisingOnForeground = false
+        }
+        serverGeneration.incrementAndGet()
         val perms = hasBlePermissions()
         advertiserController.stop(hasPermissions = perms)
+        notificationDispatcher.resetAllSessions("GATT Server 已停止或重啟")
+
         if (perms) {
             try {
                 gattServer?.clearServices()
@@ -433,6 +799,7 @@ class KoboBleGattServer(
         _state.update {
             it.copy(
                 advertisingState = AdvertisingState.Idle,
+                dispatcherState = BleDispatcherState.Idle,
                 servicesRegistered = emptyList(),
                 connectedClients = emptyList()
             )
@@ -443,7 +810,8 @@ class KoboBleGattServer(
     }
 
     @SuppressLint("MissingPermission")
-    private fun enqueueNextServiceLocked() {
+    private fun enqueueNextServiceLocked(generation: Long) {
+        if (serverGeneration.get() != generation) return
         val next = synchronized(serviceQueueLock) { pendingServices.removeFirstOrNull() }
         if (next == null) {
             val leAdvertiser = pendingAdvertiser ?: return
@@ -463,46 +831,72 @@ class KoboBleGattServer(
         }
         if (!added) {
             appendLog(BleLogDirection.ERR, "GATT", "addService($label) 回傳 false，嘗試繼續")
-            enqueueNextServiceLocked()
+            enqueueNextServiceLocked(generation)
         }
     }
 
-    private val gattServerCallback = object : BluetoothGattServerCallback() {
+    private fun createGattServerCallback(generation: Long) = object : BluetoothGattServerCallback() {
+
+        private fun isActiveSession(): Boolean = serverGeneration.get() == generation && gattServer != null
 
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            if (!isActiveSession()) return
             val name = BleGattServiceFactory.serviceLabel(service.uuid, customServiceUuid)
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                _state.update { it.copy(servicesRegistered = it.servicesRegistered + name) }
+                _state.update { current ->
+                    val nextList = if (name in current.servicesRegistered) {
+                        current.servicesRegistered
+                    } else {
+                        current.servicesRegistered + name
+                    }
+                    current.copy(servicesRegistered = nextList)
+                }
                 appendLog(BleLogDirection.SYS, "GATT", "Service 已掛載：$name")
             } else {
                 appendLog(BleLogDirection.ERR, "GATT", "Service 掛載失敗：$name (status=$status)")
             }
-            enqueueNextServiceLocked()
+            enqueueNextServiceLocked(generation)
         }
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (!isActiveSession()) return
             val addr = device.address
+            val masked = BlePrivacyUtils.maskMacAddress(addr)
             val devName = try {
                 device.name?.takeIf { it.isNotBlank() } ?: "BLE Client"
             } catch (_: SecurityException) {
                 "BLE Client"
             }
+            val bond = readBondState(device)
 
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                val epoch = notificationDispatcher.onDeviceConnected(addr)
                 connectedDevices[addr] = device
-                clientStates[addr] = ConnectedBleClient(address = addr, name = devName)
+                clientStates[addr] = ConnectedBleClient(
+                    address = addr,
+                    name = devName,
+                    mtu = BleConstants.DEFAULT_BLE_MTU,
+                    hidSubscribed = false,
+                    utf8Subscribed = false,
+                    batterySubscribed = false,
+                    bondState = bond,
+                    sessionEpoch = epoch,
+                    protocolVersion = BleProtocolVersion.LEGACY_RAW_UTF8
+                )
                 syncConnectedClientsState()
-                appendLog(BleLogDirection.SYS, "CONN", "裝置已連線：$devName ($addr)")
+                appendLog(BleLogDirection.SYS, "CONN", "裝置已連線：$devName ($masked, bond=$bond)")
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                notificationDispatcher.onDeviceDisconnected(addr)
                 connectedDevices.remove(addr)
                 clientStates.remove(addr)
                 syncConnectedClientsState()
-                appendLog(BleLogDirection.SYS, "CONN", "裝置已斷線：$devName ($addr)")
+                appendLog(BleLogDirection.SYS, "CONN", "裝置已斷線：$devName ($masked, status=$status)")
             }
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            if (!isActiveSession()) return
             val safeMtu = mtu.coerceAtLeast(BleConstants.DEFAULT_BLE_MTU)
             clientStates.computeIfPresent(device.address) { _, current ->
                 current.copy(mtu = safeMtu)
@@ -511,7 +905,7 @@ class KoboBleGattServer(
             appendLog(
                 BleLogDirection.SYS,
                 "MTU",
-                "${device.address} 協商 MTU=$safeMtu（單包上限 ${safeMtu - 3} bytes）"
+                "${BlePrivacyUtils.maskMacAddress(device.address)} 協商 MTU=$safeMtu（單包上限 ${safeMtu - 3} bytes）"
             )
         }
 
@@ -522,6 +916,7 @@ class KoboBleGattServer(
             offset: Int,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (!isActiveSession()) return
             val server = gattServer ?: return
             val fullData = resolveCharacteristicReadPayload(characteristic.uuid)
             val label = BleGattServiceFactory.characteristicLabel(
@@ -538,7 +933,7 @@ class KoboBleGattServer(
                     offset,
                     null
                 )
-                appendLog(BleLogDirection.ERR, "READ", "未知 Characteristic: ${characteristic.uuid}")
+                appendLog(BleLogDirection.ERR, "READ", "拒絕讀取 $label")
                 return
             }
 
@@ -560,12 +955,14 @@ class KoboBleGattServer(
             }
 
             server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, sliced)
-            appendLog(
-                BleLogDirection.RX,
-                "READ",
-                "$label (offset=$offset, 回傳 ${sliced.size}/${fullData.size}B)",
-                HidProtocolUtils.bytesToHex(sliced, maxBytes = 24)
+            val (summary, hex) = BlePrivacyUtils.formatPayloadLog(
+                metadataSummary = "$label (offset=$offset, 回傳 ${sliced.size}/${fullData.size}B)",
+                verboseSummary = "$label (offset=$offset, 回傳 ${sliced.size}/${fullData.size}B)",
+                rawBytes = sliced,
+                verbosePayloadLogging = currentConfig.verbosePayloadLogging,
+                maxHexBytes = 24
             )
+            appendLog(BleLogDirection.RX, "READ", summary, hex)
         }
 
         @SuppressLint("MissingPermission")
@@ -578,11 +975,18 @@ class KoboBleGattServer(
             offset: Int,
             value: ByteArray?
         ) {
+            if (!isActiveSession()) return
             val server = gattServer ?: return
             val bytes = value ?: ByteArray(0)
-            handleCharacteristicWrite(characteristic.uuid, bytes)
+            val status = handleCharacteristicWrite(device.address, characteristic.uuid, bytes)
             if (responseNeeded) {
-                server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, bytes)
+                server.sendResponse(
+                    device,
+                    requestId,
+                    status,
+                    offset,
+                    if (status == BluetoothGatt.GATT_SUCCESS) bytes else null
+                )
             }
         }
 
@@ -593,6 +997,7 @@ class KoboBleGattServer(
             offset: Int,
             descriptor: BluetoothGattDescriptor
         ) {
+            if (!isActiveSession()) return
             val server = gattServer ?: return
             val fullData = resolveDescriptorReadPayload(device.address, descriptor)
             val sliced = HidProtocolUtils.sliceForOffset(fullData, offset)
@@ -609,8 +1014,7 @@ class KoboBleGattServer(
             appendLog(
                 BleLogDirection.RX,
                 "DESC-R",
-                "$charName / ${BleGattServiceFactory.descriptorLabel(descriptor.uuid)}",
-                HidProtocolUtils.bytesToHex(sliced)
+                "$charName / ${BleGattServiceFactory.descriptorLabel(descriptor.uuid)}"
             )
         }
 
@@ -624,6 +1028,7 @@ class KoboBleGattServer(
             offset: Int,
             value: ByteArray?
         ) {
+            if (!isActiveSession()) return
             val server = gattServer ?: return
             val bytes = value ?: ByteArray(0)
 
@@ -633,7 +1038,12 @@ class KoboBleGattServer(
                 val parentUuid = descriptor.characteristic?.uuid
 
                 clientStates.compute(device.address) { addr, existing ->
-                    val base = existing ?: ConnectedBleClient(address = addr, name = "BLE Client")
+                    val base = existing ?: ConnectedBleClient(
+                        address = addr,
+                        name = "BLE Client",
+                        bondState = readBondState(device),
+                        sessionEpoch = notificationDispatcher.currentEpochFor(addr).coerceAtLeast(1L)
+                    )
                     when (parentUuid) {
                         BleConstants.CHAR_HID_REPORT -> base.copy(hidSubscribed = enabled)
                         BleConstants.CHAR_BATTERY_LEVEL -> base.copy(batterySubscribed = enabled)
@@ -652,8 +1062,7 @@ class KoboBleGattServer(
                 appendLog(
                     BleLogDirection.RX,
                     "CCCD",
-                    "$charName $statusText",
-                    HidProtocolUtils.bytesToHex(bytes)
+                    "${BlePrivacyUtils.maskMacAddress(device.address)} $charName $statusText"
                 )
             }
 
@@ -663,7 +1072,8 @@ class KoboBleGattServer(
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-            notificationDispatcher.onNotificationSent(status)
+            if (!isActiveSession()) return
+            notificationDispatcher.onNotificationSent(device.address, status)
         }
     }
 
@@ -671,17 +1081,20 @@ class KoboBleGattServer(
         BleConstants.CHAR_MANUFACTURER_NAME -> BleConstants.MANUFACTURER_NAME_BYTES
         BleConstants.CHAR_MODEL_NUMBER -> BleConstants.MODEL_NUMBER_BYTES
         BleConstants.CHAR_PNP_ID -> BleConstants.PNP_ID_BYTES
-        BleConstants.CHAR_BATTERY_LEVEL -> BleConstants.BATTERY_LEVEL_FULL
+        BleConstants.CHAR_BATTERY_LEVEL -> AndroidBatteryMonitor.toBatteryCharacteristicBytes(
+            AndroidBatteryMonitor.readBatteryPercent(context) ?: _state.value.batteryLevelPercent
+        )
         BleConstants.CHAR_HID_INFO -> BleConstants.HID_INFO_BYTES
         BleConstants.CHAR_REPORT_MAP -> BleConstants.KEYBOARD_REPORT_MAP
         BleConstants.CHAR_PROTOCOL_MODE -> protocolMode
         BleConstants.CHAR_HID_REPORT -> BleConstants.EMPTY_KEYBOARD_REPORT
-        customTxUuid -> lastUtf8Payload
+        // customTxUuid intentionally omitted: Notify-only, read prohibited
         else -> null
     }
 
-    private fun handleCharacteristicWrite(uuid: UUID, bytes: ByteArray) {
-        when (uuid) {
+    private fun handleCharacteristicWrite(deviceAddress: String, uuid: UUID, bytes: ByteArray): Int {
+        val masked = BlePrivacyUtils.maskMacAddress(deviceAddress)
+        return when (uuid) {
             BleConstants.CHAR_PROTOCOL_MODE -> {
                 if (bytes.isNotEmpty()) {
                     protocolMode = bytes.copyOf(1)
@@ -689,9 +1102,9 @@ class KoboBleGattServer(
                 appendLog(
                     BleLogDirection.RX,
                     "WRITE",
-                    "HID Protocol Mode 設為 0x%02X".format(protocolMode.firstOrNull() ?: 1),
-                    HidProtocolUtils.bytesToHex(bytes)
+                    "$masked HID Protocol Mode 設為 0x%02X".format(protocolMode.firstOrNull() ?: 1)
                 )
+                BluetoothGatt.GATT_SUCCESS
             }
 
             BleConstants.CHAR_HID_CONTROL_POINT -> {
@@ -701,17 +1114,62 @@ class KoboBleGattServer(
                     1 -> "Exit Suspend"
                     else -> "0x%02X".format(cmd)
                 }
-                appendLog(BleLogDirection.RX, "HID-CP", "HID Control Point: $desc")
+                appendLog(BleLogDirection.RX, "HID-CP", "$masked HID Control Point: $desc")
+                BluetoothGatt.GATT_SUCCESS
             }
 
             customRxUuid -> {
-                val utf8Text = String(bytes, Charsets.UTF_8)
-                appendLog(
-                    BleLogDirection.RX,
-                    "MOMOJI-RX",
-                    "收到 Momoji 訊息：「$utf8Text」(${bytes.size}B)",
-                    HidProtocolUtils.bytesToHex(bytes)
-                )
+                val isTrusted = synchronized(trustedAddressesLock) {
+                    deviceAddress in trustedDeviceAddresses
+                }
+                if (!isTrusted) {
+                    appendLog(
+                        BleLogDirection.ERR,
+                        "AUTH",
+                        "拒絕未授權裝置 $masked 寫入 Momoji RX (${bytes.size}B)"
+                    )
+                    return BluetoothGatt.GATT_WRITE_NOT_PERMITTED
+                }
+
+                when (val decoded = BleFramedProtocolCodec.decode(bytes)) {
+                    is BleFramedPacket.Capability -> {
+                        if ((decoded.flags.toInt() and BleFramedPacket.CAP_FLAG_ACK_V1.toInt()) != 0) {
+                            clientStates.computeIfPresent(deviceAddress) { _, client ->
+                                client.copy(protocolVersion = BleProtocolVersion.V1_FRAMED_ACK)
+                            }
+                            syncConnectedClientsState()
+                            appendLog(
+                                BleLogDirection.RX,
+                                "PROTO",
+                                "$masked 啟用 Momoji v1 應用層 ACK 協定"
+                            )
+                        }
+                    }
+
+                    is BleFramedPacket.Ack -> {
+                        notificationDispatcher.onAppLayerAck(deviceAddress, decoded.messageId)
+                    }
+
+                    is BleFramedPacket.Nack -> {
+                        notificationDispatcher.onAppLayerNack(
+                            deviceAddress,
+                            decoded.messageId,
+                            decoded.reasonCode
+                        )
+                    }
+
+                    else -> {
+                        val utf8Text = String(bytes, Charsets.UTF_8)
+                        val (summary, hex) = BlePrivacyUtils.formatPayloadLog(
+                            metadataSummary = "收到 Momoji RX 封包 ($masked, ${bytes.size}B)",
+                            verboseSummary = "收到 Momoji RX ($masked)：「$utf8Text」(${bytes.size}B)",
+                            rawBytes = bytes,
+                            verbosePayloadLogging = currentConfig.verbosePayloadLogging
+                        )
+                        appendLog(BleLogDirection.RX, "MOMOJI-RX", summary, hex)
+                    }
+                }
+                BluetoothGatt.GATT_SUCCESS
             }
 
             else -> {
@@ -720,12 +1178,8 @@ class KoboBleGattServer(
                     customTxUuid,
                     customRxUuid
                 )
-                appendLog(
-                    BleLogDirection.RX,
-                    "WRITE",
-                    "$charName (${bytes.size}B)",
-                    HidProtocolUtils.bytesToHex(bytes)
-                )
+                appendLog(BleLogDirection.RX, "WRITE", "$masked $charName (${bytes.size}B)")
+                BluetoothGatt.GATT_SUCCESS
             }
         }
     }
@@ -749,12 +1203,147 @@ class KoboBleGattServer(
                 BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
             }
         }
+
         else -> ByteArray(0)
     }
 
+    private fun handleBluetoothAdapterStateChanged(btState: Int) {
+        when (btState) {
+            BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                appendLog(BleLogDirection.SYS, "BT", "系統藍牙已關閉，清理 GATT Server 與佇列")
+                stopInternal(silent = true, clearDesiredRunning = false)
+                refreshHardwareState()
+            }
+
+            BluetoothAdapter.STATE_ON -> {
+                appendLog(BleLogDirection.SYS, "BT", "系統藍牙已開啟")
+                refreshHardwareState()
+                if (desiredRunning && hasBlePermissions()) {
+                    start(currentConfig)
+                }
+            }
+        }
+    }
+
+    private fun handleBondStateChanged(device: BluetoothDevice, newBondState: Int) {
+        val mapped = mapBondState(newBondState)
+        clientStates.computeIfPresent(device.address) { _, current ->
+            current.copy(bondState = mapped)
+        }
+        syncConnectedClientsState()
+        appendLog(
+            BleLogDirection.SYS,
+            "BOND",
+            "${BlePrivacyUtils.maskMacAddress(device.address)} 配對狀態變更：$mapped"
+        )
+    }
+
+    private fun handleBatteryLevelChanged(percent: Int) {
+        val previous = lastReportedBatteryPercent
+        lastReportedBatteryPercent = percent
+        _state.update { it.copy(batteryLevelPercent = percent) }
+
+        if (previous == percent) return
+        val batteryChar = batteryLevelChar ?: return
+        val payload = AndroidBatteryMonitor.toBatteryCharacteristicBytes(percent)
+        clientStates.values.filter { it.batterySubscribed }.forEach { client ->
+            notificationDispatcher.enqueue(
+                deviceAddress = client.address,
+                characteristicUuid = batteryChar.uuid,
+                confirm = false,
+                channelLabel = "BATTERY",
+                payloadSource = BlePayloadSource.RawFrames(
+                    listOf(
+                        BleRawFrame(
+                            payload = payload,
+                            sourceLabel = "BATT",
+                            metadataDescription = "電量更新 $percent%",
+                            verboseDescription = "電量更新 $percent%"
+                        )
+                    )
+                )
+            )
+        }
+    }
+
+    private fun updateBatterySnapshot() {
+        val percent = AndroidBatteryMonitor.readBatteryPercent(context)
+        if (percent != null) {
+            lastReportedBatteryPercent = percent
+            _state.update { it.copy(batteryLevelPercent = percent) }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readBondState(device: BluetoothDevice): BleBondState {
+        return try {
+            mapBondState(device.bondState)
+        } catch (_: SecurityException) {
+            BleBondState.UNKNOWN
+        }
+    }
+
+    private fun mapBondState(bondState: Int): BleBondState = when (bondState) {
+        BluetoothDevice.BOND_BONDED -> BleBondState.BONDED
+        BluetoothDevice.BOND_BONDING -> BleBondState.BONDING
+        BluetoothDevice.BOND_NONE -> BleBondState.NONE
+        else -> BleBondState.UNKNOWN
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
+    }
+
+    private fun registerSystemReceivers() {
+        if (!receiversRegistered.compareAndSet(false, true)) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                systemEventReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        } catch (_: Exception) {
+            receiversRegistered.set(false)
+        }
+    }
+
+    private fun unregisterSystemReceivers() {
+        if (!receiversRegistered.compareAndSet(true, false)) return
+        try {
+            context.unregisterReceiver(systemEventReceiver)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun syncConnectedClientsState() {
-        val list = clientStates.values.sortedBy { it.connectedAtMs }
-        _state.update { it.copy(connectedClients = list) }
+        val (trusted, selected) = synchronized(trustedAddressesLock) {
+            trustedDeviceAddresses to selectedTargetAddress
+        }
+        val rawSorted = clientStates.values.sortedBy { it.connectedAtMs }
+        val flagged = BleClientAuthorizationPolicy.applyFlags(rawSorted, trusted, selected)
+        val effectiveTarget = BleClientAuthorizationPolicy.resolveEffectiveTargetAddress(
+            rawSorted,
+            trusted,
+            selected
+        )
+        _state.update {
+            it.copy(
+                connectedClients = flagged,
+                trustedDeviceAddresses = trusted,
+                selectedTargetAddress = effectiveTarget ?: selected
+            )
+        }
     }
 
     private fun appendLog(
@@ -779,5 +1368,6 @@ class KoboBleGattServer(
 
     companion object {
         private const val MAX_LOG_ENTRIES = 200
+        private const val MAX_RECENT_DELIVERIES = 20
     }
 }
